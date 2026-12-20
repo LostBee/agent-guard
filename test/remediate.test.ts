@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fix, harden, manageHook } from '../src/remediate/index.js';
@@ -62,7 +62,7 @@ describe('fix remediation', () => {
       const backupPath = res.actions.find((a) => a.backupPath)?.backupPath;
       assert.ok(backupPath && existsSync(backupPath), 'Expected out-of-tree backup file to exist');
       assert.ok(
-        path.resolve(backupPath).startsWith(path.resolve(backupDir.dir)),
+        realpathSync.native(path.resolve(backupPath)).startsWith(realpathSync.native(path.resolve(backupDir.dir))),
         `Expected backup in backupDir, got ${backupPath}`,
       );
 
