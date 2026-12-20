@@ -1,0 +1,240 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { SafeReadResult, ScanWarning, WarningCode } from '../types.js';
+
+export const DEFAULT_MAX_FILE_SIZE_BYTES = 1_048_576; // 1 MiB
+export const BINARY_CHECK_BYTES = 8192;
+
+export interface SafeReadTailResult extends SafeReadResult {
+  truncated?: boolean;
+}
+
+export function isBinaryBuffer(buf: Buffer): boolean {
+  const checkLen = Math.min(buf.length, BINARY_CHECK_BYTES);
+  for (let i = 0; i < checkLen; i++) {
+    if (buf[i] === 0x00) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function detectEol(text: string): '\r\n' | '\n' {
+  return text.includes('\r\n') ? '\r\n' : '\n';
+}
+
+export function stripBom(text: string): { content: string; hadBom: boolean } {
+  if (text.length > 0 && text.charCodeAt(0) === 0xfeff) {
+    return { content: text.slice(1), hadBom: true };
+  }
+  return { content: text, hadBom: false };
+}
+
+export function toPosixPath(filePath: string): string {
+  return filePath.replace(/\\/g, '/');
+}
+
+export function toPosixRelative(rootPath: string, absolutePath: string): string {
+  const resolvedRoot = path.resolve(rootPath);
+  const resolvedTarget = path.resolve(absolutePath);
+  const rel = path.relative(resolvedRoot, resolvedTarget);
+  let posix = toPosixPath(rel);
+  if (posix.startsWith('./')) {
+    posix = posix.slice(2);
+  }
+  return posix.length > 0 ? posix : '.';
+}
+
+export function formatHomeDisplayPath(homeDir: string, absolutePath: string): string {
+  const resolvedHome = path.resolve(homeDir);
+  const resolvedTarget = path.resolve(absolutePath);
+  const rel = path.relative(resolvedHome, resolvedTarget);
+  if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+    return `~/${toPosixPath(rel)}`;
+  }
+  return toPosixPath(resolvedTarget);
+}
+
+export function classifyFsErrorCode(err: unknown): WarningCode {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  if (code === 'EACCES' || code === 'EPERM' || code === 'EBUSY') {
+    return 'PERMISSION_DENIED';
+  }
+  if (code === 'ENOENT' || code === 'ENOTDIR') {
+    return 'PATH_NOT_FOUND';
+  }
+  return 'READ_ERROR';
+}
+
+function makeWarning(code: WarningCode, filePath: string, message: string): ScanWarning {
+  return { code, file: toPosixPath(filePath), message };
+}
+
+export function safeReadTextFile(
+  filePath: string,
+  maxBytes: number = DEFAULT_MAX_FILE_SIZE_BYTES,
+): SafeReadResult {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+  } catch (err) {
+    const code = classifyFsErrorCode(err);
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      warning: makeWarning(code, filePath, `Unable to stat file: ${msg}`),
+    };
+  }
+
+  if (!stat.isFile()) {
+    return {
+      ok: false,
+      warning: makeWarning('READ_ERROR', filePath, 'Target path is not a regular file.'),
+    };
+  }
+
+  if (stat.size > maxBytes) {
+    return {
+      ok: false,
+      warning: makeWarning(
+        'FILE_TOO_LARGE',
+        filePath,
+        `File size (${stat.size} bytes) exceeds limit of ${maxBytes} bytes.`,
+      ),
+    };
+  }
+
+  let buf: Buffer;
+  try {
+    buf = fs.readFileSync(filePath);
+  } catch (err) {
+    const code = classifyFsErrorCode(err);
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      warning: makeWarning(code, filePath, `Unable to read file: ${msg}`),
+    };
+  }
+
+  if (isBinaryBuffer(buf)) {
+    return {
+      ok: false,
+      warning: makeWarning('BINARY_SKIPPED', filePath, 'Skipped binary file (NUL byte detected).'),
+    };
+  }
+
+  const rawText = buf.toString('utf8');
+  const { content, hadBom } = stripBom(rawText);
+  const eol = detectEol(content);
+
+  return {
+    ok: true,
+    content,
+    eol,
+    hadBom,
+  };
+}
+
+export function safeReadTailTextFile(
+  filePath: string,
+  maxBytes: number = DEFAULT_MAX_FILE_SIZE_BYTES,
+): SafeReadTailResult {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+  } catch (err) {
+    const code = classifyFsErrorCode(err);
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      warning: makeWarning(code, filePath, `Unable to stat file: ${msg}`),
+    };
+  }
+
+  if (!stat.isFile()) {
+    return {
+      ok: false,
+      warning: makeWarning('READ_ERROR', filePath, 'Target path is not a regular file.'),
+    };
+  }
+
+  if (stat.size <= maxBytes) {
+    const res = safeReadTextFile(filePath, maxBytes);
+    return { ...res, truncated: false };
+  }
+
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, 'r');
+
+    // Check head for binary NUL bytes
+    const headLen = Math.min(BINARY_CHECK_BYTES, stat.size);
+    const headBuf = Buffer.alloc(headLen);
+    fs.readSync(fd, headBuf, 0, headLen, 0);
+    if (isBinaryBuffer(headBuf)) {
+      return {
+        ok: false,
+        warning: makeWarning('BINARY_SKIPPED', filePath, 'Skipped binary file (NUL byte detected).'),
+      };
+    }
+
+    // Read tail chunk
+    const offset = Math.max(0, stat.size - maxBytes);
+    const tailLen = stat.size - offset;
+    const tailBuf = Buffer.alloc(tailLen);
+    let totalRead = 0;
+    while (totalRead < tailLen) {
+      const n = fs.readSync(fd, tailBuf, totalRead, tailLen - totalRead, offset + totalRead);
+      if (n <= 0) break;
+      totalRead += n;
+    }
+
+    const slice = tailBuf.subarray(0, totalRead);
+    if (isBinaryBuffer(slice)) {
+      return {
+        ok: false,
+        warning: makeWarning('BINARY_SKIPPED', filePath, 'Skipped binary file (NUL byte detected).'),
+      };
+    }
+
+    let rawText = slice.toString('utf8');
+    // Drop potentially partial first line when seeking mid-file
+    if (offset > 0) {
+      const firstNewline = rawText.indexOf('\n');
+      if (firstNewline !== -1) {
+        rawText = rawText.slice(firstNewline + 1);
+      }
+    }
+
+    const { content, hadBom } = stripBom(rawText);
+    const eol = detectEol(content);
+
+    return {
+      ok: true,
+      content,
+      eol,
+      hadBom,
+      truncated: true,
+      warning: makeWarning(
+        'FILE_TOO_LARGE',
+        filePath,
+        `History file (${stat.size} bytes) exceeded ${maxBytes} bytes; scanned last ${maxBytes} bytes (tail) only.`,
+      ),
+    };
+  } catch (err) {
+    const code = classifyFsErrorCode(err);
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      warning: makeWarning(code, filePath, `Unable to read file tail: ${msg}`),
+    };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+}

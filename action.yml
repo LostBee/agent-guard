@@ -1,0 +1,41 @@
+name: 'agent-guard'
+description: 'Audit AI coding agent configs (.claude, .cursor, .codex, .windsurf, MCP, .env) for leaked secrets'
+inputs:
+  path:
+    description: 'Directory to scan'
+    required: false
+    default: '.'
+  fail-on:
+    description: 'Minimum severity to fail (critical|high|medium|low)'
+    required: false
+    default: 'high'
+  sarif-file:
+    description: 'Optional path to write SARIF 2.1.0 report'
+    required: false
+    default: ''
+  git-history:
+    description: 'Also scan recent git history for AI config leaks (true|false)'
+    required: false
+    default: 'false'
+runs:
+  using: 'composite'
+  steps:
+    - name: Run agent-guard
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_GIT_HISTORY: ${{ inputs.git-history }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+      run: |
+        if [ ! -f "$ACTION_PATH/dist/bin.js" ]; then (cd "$ACTION_PATH" && npm ci --ignore-scripts && npm run build >/dev/null); fi
+        ARGS=("scan" "$INPUT_PATH" "--fail-on" "$INPUT_FAIL_ON")
+        if [ "$INPUT_GIT_HISTORY" = "true" ]; then
+          ARGS+=("--git-history")
+        fi
+        if [ -n "$INPUT_SARIF_FILE" ]; then
+          node "$ACTION_PATH/dist/bin.js" "${ARGS[@]}" --sarif > "$INPUT_SARIF_FILE"
+        else
+          node "$ACTION_PATH/dist/bin.js" "${ARGS[@]}"
+        fi

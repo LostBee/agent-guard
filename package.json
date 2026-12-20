@@ -1,0 +1,56 @@
+{
+  "name": "agent-guard",
+  "version": "0.1.0",
+  "description": "Zero-dependency offline CLI, pre-commit hook, and GitHub Action that detects and remediates plaintext secrets leaked in AI coding agent configs (.claude, .cursor, .codex, .windsurf, MCP, .env, shell history).",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "agent-guard": "./dist/bin.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepare": "npm run build",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "tsc -p tsconfig.test.json && node --test dist-test/test",
+    "clean": "node -e \"const fs=require('fs'); fs.rmSync('dist',{recursive:true,force:true}); fs.rmSync('dist-test',{recursive:true,force:true});\""
+  },
+  "keywords": [
+    "security",
+    "secrets",
+    "secret-scanner",
+    "claude-code",
+    "cursor",
+    "codex",
+    "windsurf",
+    "mcp",
+    "ai-agents",
+    "pre-commit",
+    "sarif",
+    "cli"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LostBee/agent-guard.git"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^20.17.0",
+    "typescript": "^5.7.3"
+  }
+}
