@@ -99,7 +99,7 @@ Dry-run: 2 files would be created or updated.
 
 AI coding agents introduce credential leak surfaces that standard git-only secret scanners miss:
 
-1. **Approval allowlist persistence (`anthropics/claude-code#13106`):** Clicking "Yes, and don't ask again" on a command that contains an inline key (`curl -H "x-api-key: ..."`, `ANTHROPIC_API_KEY=... npm test`) writes the raw command string into `.claude/settings.local.json` under `permissions.allow`.
+1. **Approval allowlist persistence ([#113150](https://github.com/anthropics/claude-code/issues/113150), [#5544](https://github.com/anthropics/claude-code/issues/5544), [#13106](https://github.com/anthropics/claude-code/issues/13106)):** Clicking "Yes, and don't ask again" on a command that contains an inline key (`curl -H "x-api-key: ..."`, `ANTHROPIC_API_KEY=... npm test`) writes the raw command string into `.claude/settings.local.json` under `permissions.allow`.
 2. **Hardcoded MCP configs:** `.mcp.json`, `.claude/mcp.json`, `~/.claude.json`, `.cursor/mcp.json`, `.windsurf/mcp.json`, `.vscode/mcp.json`, and `claude_desktop_config.json` routinely store literal tokens inside `mcpServers.*.env`, `args`, `headers`, or `url` instead of environment variable references (`${VAR}` or `${env:VAR}`).
 3. **`.gitignore` does not stop local agent reads:** Putting `.env` in `.gitignore` keeps it out of commits, not out of the context window. Without explicit deny/ignore rules in `.claude/settings.json`, `.cursorignore`, or `.codeiumignore`, agents can still read `.env` files directly off disk.
 4. **Shell history credential leaks:** One-off CLI flags (`--token`, `--api-key`, `Authorization: Bearer ...`) persist in Bash, Zsh, Fish, and Windows PowerShell `PSReadLine` history files outside any repository.
@@ -111,7 +111,7 @@ AI coding agents introduce credential leak surfaces that standard git-only secre
 | Capability | `agent-guard` | Gitleaks / TruffleHog | `.gitignore` |
 | :--- | :--- | :--- | :--- |
 | Primary focus | AI coding agent configs, MCP, `.env` hygiene, shell history | Full-repo & git history secret scanning | Excluding files from git tracking |
-| Parses `.claude/settings*.json` allowlists (`#13106`) | Yes (`AG-CFG-001`) | Text/regex only | No |
+| Parses `.claude/settings*.json` allowlists (#113150 / #5544) | Yes (`AG-CFG-001`) | Text/regex only | No |
 | Parses MCP `env`, `args`, `headers`, `url` (with JSONC support) | Yes (`AG-CFG-002`) | Text/regex only | No |
 | Detects missing agent `.env` deny rules | Yes (`AG-HYG-004`) | No | No |
 | Automated remediation (out-of-tree backups, tool-aware `${VAR}` / `${env:VAR}`) | Yes (`fix`) | No | No |
