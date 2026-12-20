@@ -1,4 +1,4 @@
-name: 'agent-guard'
+name: 'Agent Guard Secret Audit'
 description: 'Audit AI coding agent configs (.claude, .cursor, .codex, .windsurf, MCP, .env) for leaked secrets'
 branding:
   icon: 'shield'
