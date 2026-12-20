@@ -7,6 +7,7 @@ import type {
   ScanTarget,
   ScanWarning,
   Severity,
+  SourceKind,
 } from '../types.js';
 import {
   computeFindingId,
@@ -17,7 +18,7 @@ import {
   maskLineSnippet,
   maskSecret,
 } from '../detectors/index.js';
-import { safeReadTextFile } from './fs-utils.js';
+import { createOccurrenceCounter, safeReadTextFile } from './fs-utils.js';
 import { parseJsonc } from './jsonc.js';
 
 export interface ConfigAuditResult {
@@ -28,15 +29,120 @@ export interface ConfigAuditResult {
 const ENV_VAR_REF_RE =
   /^(?:\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%|\{\{[^}]+\}\}|<[^>]+>)$/;
 
-const SECRET_ENV_KEY_RE =
-  /(?:API_KEY|APIKEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY|AUTH_KEY|CLIENT_SECRET|SIGNING_SECRET|ENCRYPTION_KEY|WEBHOOK_SECRET|AUTH_TOKEN|ACCESS_TOKEN|BEARER|CREDENTIAL|DATABASE_URL)/i;
+/**
+ * Canonical word-boundary secret env key pattern.
+ * Bounded by start/end or `_`/`-`/`.` so words like `LOG_PASSTHROUGH` or `AUTHOR` never match.
+ * Use `isSecretEnvKey()` to also split camelCase boundaries before testing.
+ */
+export const SECRET_ENV_KEY_RE =
+  /(?:^|[_.-])(?:API[_-]?KEY|APIKEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE[_-]?KEY|ACCESS[_-]?KEY|AUTH[_-]?KEY|AUTH[_-]?TOKEN|CLIENT[_-]?SECRET|SIGNING[_-]?SECRET|ENCRYPTION[_-]?KEY|WEBHOOK[_-]?SECRET|BEARER|CREDENTIAL|CREDENTIALS|DATABASE[_-]?URL|CONNECTION[_-]?STRING)(?:$|[_.-])/i;
 
 const CLI_SECRET_FLAG_RE =
   /^(?:--(?:token|api-key|apikey|password|passwd|secret|auth-token|access-token|bearer|key)|-[kptH])$/i;
 
+const AUTH_HEADER_NAME_RE =
+  /^(?:authorization|proxy-authorization|x-api-key|api-key|x-auth-token|x-access-token|x-secret|x-token)$/i;
+
+const AUTH_SCHEME_PREFIX_RE = /^(?:Bearer|Token|Basic|ApiKey|Digest)\s+(.+)$/i;
+
+const URL_USERINFO_RE = /^([a-z][a-z0-9+.-]*:\/\/)([^:@/\s]+):([^@\s/]+)@/i;
+
+const URL_SECRET_QUERY_RE =
+  /[?&](token|api[_-]?key|apikey|key|secret|access[_-]?token|auth[_-]?token|password|passwd)=([^&#\s]+)/gi;
+
 interface ExtraSecretSpan {
   rawMatch: string;
   masked: string;
+}
+
+interface PendingFinding {
+  finding: Finding;
+  rawLine: string;
+  fallback: string;
+}
+
+export function isSecretEnvKey(key: string): boolean {
+  const normalized = key
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2');
+  return SECRET_ENV_KEY_RE.test(normalized);
+}
+
+export function isEnvVarReference(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  if (ENV_VAR_REF_RE.test(trimmed)) return true;
+  if (
+    trimmed.startsWith('process.env.') ||
+    trimmed.startsWith('os.environ') ||
+    trimmed.startsWith('import.meta.env') ||
+    trimmed.startsWith('Deno.env')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Canonical predicate shared between scanner and `fix-mcp.ts` to decide whether
+ * an MCP `env` entry contains a hardcoded secret.
+ */
+export function isHardcodedMcpEnvSecret(
+  key: string,
+  val: string,
+  context: DetectContext,
+): boolean {
+  if (typeof val !== 'string' || isEnvVarReference(val)) {
+    return false;
+  }
+  const detections = detectSecretsInLine(`${key}=${val}`, 1, context);
+  if (detections.length > 0) {
+    return true;
+  }
+  if (
+    isSecretEnvKey(key) &&
+    val.trim().length >= 12 &&
+    !isLikelyFalsePositive(val, {
+      line: `${key}=${val}`,
+      filePath: context.filePath,
+    })
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isClaudeCodeMcpTarget(displayPath: string, sourceKind: SourceKind): boolean {
+  const lower = displayPath.toLowerCase();
+  const base = path.posix.basename(lower);
+  if (sourceKind === 'claude-settings') return true;
+  if (base === '.mcp.json' || base === '.claude.json') return true;
+  if (lower === '.claude/mcp.json' || lower.endsWith('/.claude/mcp.json')) return true;
+  return false;
+}
+
+function formatMcpEnvPlaceholder(
+  displayPath: string,
+  sourceKind: SourceKind,
+  varName: string,
+): string {
+  return isClaudeCodeMcpTarget(displayPath, sourceKind)
+    ? `\${${varName}}`
+    : `\${env:${varName}}`;
+}
+
+function deriveEnvVarFromName(name: string, fallback = 'API_TOKEN'): string {
+  const normalized = name
+    .trim()
+    .replace(/^x-/i, '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/[^A-Za-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .toUpperCase();
+  if (!normalized || normalized === 'AUTHORIZATION') {
+    return fallback;
+  }
+  return /^[A-Z]/.test(normalized) ? normalized : `API_${normalized}`;
 }
 
 function addAllOccurrences(
@@ -120,21 +226,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isEnvVarReference(value: string): boolean {
-  const trimmed = value.trim();
-  if (!trimmed) return true;
-  if (ENV_VAR_REF_RE.test(trimmed)) return true;
-  if (
-    trimmed.startsWith('process.env.') ||
-    trimmed.startsWith('os.environ') ||
-    trimmed.startsWith('import.meta.env') ||
-    trimmed.startsWith('Deno.env')
-  ) {
-    return true;
-  }
-  return false;
-}
-
 /**
  * Finds the 1-based line number and column for a JSON string literal in raw text,
  * starting the search after an optional anchor key (e.g., `"allow"`, `"env"`, `"args"`).
@@ -197,10 +288,13 @@ function findStringLocationInJson(
 function detectionToGenericFinding(
   d: RawDetection,
   target: ScanTarget,
+  nextOcc: (key: string) => number,
   gitTracked?: boolean,
 ): Finding {
+  const anchor = d.maskedMatch;
+  const occ = nextOcc(`${d.ruleId}\0${target.displayPath}\0${anchor}`);
   return {
-    id: computeFindingId(d.ruleId, target.displayPath, d.line, d.column, d.rawMatch),
+    id: computeFindingId(d.ruleId, target.displayPath, anchor, occ),
     ruleId: d.ruleId,
     ruleName: d.ruleName,
     provider: d.provider,
@@ -221,6 +315,519 @@ function detectionToGenericFinding(
     suggestedEnvVar: d.suggestedEnvVar,
     gitTracked,
   };
+}
+
+function collectMcpServerContainers(
+  rootObj: Record<string, unknown>,
+): Array<{ rootPrefix: string; anchorKey: string; container: Record<string, unknown> }> {
+  const containers: Array<{
+    rootPrefix: string;
+    anchorKey: string;
+    container: Record<string, unknown>;
+  }> = [];
+
+  if (isPlainObject(rootObj['mcpServers'])) {
+    containers.push({
+      rootPrefix: 'mcpServers',
+      anchorKey: 'mcpServers',
+      container: rootObj['mcpServers'],
+    });
+  }
+  if (isPlainObject(rootObj['servers'])) {
+    containers.push({
+      rootPrefix: 'servers',
+      anchorKey: 'servers',
+      container: rootObj['servers'],
+    });
+  }
+  if (isPlainObject(rootObj['projects'])) {
+    for (const [projPath, projConfig] of Object.entries(rootObj['projects'])) {
+      if (isPlainObject(projConfig) && isPlainObject(projConfig['mcpServers'])) {
+        containers.push({
+          rootPrefix: `projects[${JSON.stringify(projPath)}].mcpServers`,
+          anchorKey: projPath,
+          container: projConfig['mcpServers'],
+        });
+      }
+    }
+  }
+
+  return containers;
+}
+
+function buildMcpRemediation(
+  target: ScanTarget,
+  varName: string,
+): string {
+  if (target.sourceKind === 'claude-desktop-config') {
+    return 'Claude Desktop does not expand environment variable references in claude_desktop_config.json; rotate this credential and manage it manually or via a secret manager.';
+  }
+  const placeholder = formatMcpEnvPlaceholder(target.displayPath, target.sourceKind, varName);
+  return `Replace literal value with ${placeholder} (auto-fixable via \`agent-guard fix\`).`;
+}
+
+function auditMcpServerContainers(
+  rootObj: Record<string, unknown>,
+  lines: readonly string[],
+  target: ScanTarget,
+  context: DetectContext,
+  coveredLines: Set<number>,
+  recordLineSpan: (lineNum: number, rawMatch: string, masked: string) => void,
+  pendingFindings: PendingFinding[],
+  nextOcc: (key: string) => number,
+  gitTracked?: boolean,
+): void {
+  const isClaudeDesktop = target.sourceKind === 'claude-desktop-config';
+  const autoFixable = !isClaudeDesktop;
+  const serverContainers = collectMcpServerContainers(rootObj);
+
+  for (const { rootPrefix, anchorKey, container } of serverContainers) {
+    // Find starting line for this container (helps disambiguate multiple projects in ~/.claude.json)
+    const containerLoc = findStringLocationInJson(lines, anchorKey);
+    const containerStartLine = containerLoc.line;
+
+    for (const [serverName, serverConfig] of Object.entries(container)) {
+      if (!isPlainObject(serverConfig)) continue;
+
+      const serverLoc = findStringLocationInJson(lines, serverName, {
+        startFromLine: containerStartLine,
+      });
+      const serverStartLine = serverLoc.line;
+
+      // 1. Audit <rootPrefix>.<serverName>.env
+      const envObj = serverConfig['env'];
+      if (isPlainObject(envObj)) {
+        for (const [envKey, envVal] of Object.entries(envObj)) {
+          if (typeof envVal !== 'string' || isEnvVarReference(envVal)) continue;
+
+          const loc = findStringLocationInJson(lines, envVal, {
+            keyName: envKey,
+            afterAnchor: serverName,
+            startFromLine: serverStartLine,
+          });
+          const rawLine = lines[loc.line - 1] ?? `"${envKey}": "${envVal}"`;
+          const jsonPath = `${rootPrefix}.${serverName}.env.${envKey}`;
+
+          const detections = detectSecretsInLine(`${envKey}=${envVal}`, loc.line, context);
+          if (detections.length > 0) {
+            coveredLines.add(loc.line);
+            for (const det of detections) {
+              recordLineSpan(loc.line, det.rawMatch, det.maskedMatch);
+            }
+            const d = detections[0]!;
+            const severity: Severity = d.severity === 'critical' ? 'critical' : 'high';
+            const rawIdx = rawLine.indexOf(d.rawMatch);
+            const col = rawIdx !== -1 ? rawIdx + 1 : loc.column;
+            const endCol =
+              rawIdx !== -1 ? rawIdx + 1 + d.rawMatch.length : col + d.maskedMatch.length;
+            const occ = nextOcc(`AG-CFG-002\0${target.displayPath}\0${jsonPath}`);
+
+            pendingFindings.push({
+              rawLine,
+              fallback: `"${envKey}": "${d.maskedMatch}"`,
+              finding: {
+                id: computeFindingId('AG-CFG-002', target.displayPath, jsonPath, occ),
+                ruleId: 'AG-CFG-002',
+                ruleName: `Hardcoded ${d.ruleName} in MCP config`,
+                provider: d.provider,
+                category: 'agent-config',
+                severity,
+                confidence: d.confidence,
+                file: target.displayPath,
+                absolutePath: target.absolutePath,
+                sourceKind: target.sourceKind,
+                line: loc.line,
+                column: col,
+                endColumn: endCol,
+                maskedMatch: d.maskedMatch,
+                maskedSnippet: '',
+                message: `Hardcoded secret in ${jsonPath} (${d.maskedMatch}).`,
+                remediation: buildMcpRemediation(target, envKey),
+                autoFixable,
+                suggestedEnvVar: envKey,
+                jsonPath,
+                gitTracked,
+              },
+            });
+            continue;
+          }
+
+          if (isHardcodedMcpEnvSecret(envKey, envVal, context)) {
+            coveredLines.add(loc.line);
+            const masked = maskSecret(envVal);
+            recordLineSpan(loc.line, envVal, masked);
+            const rawIdx = rawLine.indexOf(envVal);
+            const col = rawIdx !== -1 ? rawIdx + 1 : loc.column;
+            const endCol = rawIdx !== -1 ? rawIdx + 1 + envVal.length : col + masked.length;
+            const occ = nextOcc(`AG-CFG-002\0${target.displayPath}\0${jsonPath}`);
+
+            pendingFindings.push({
+              rawLine,
+              fallback: `"${envKey}": "${masked}"`,
+              finding: {
+                id: computeFindingId('AG-CFG-002', target.displayPath, jsonPath, occ),
+                ruleId: 'AG-CFG-002',
+                ruleName: 'Hardcoded secret in MCP env config',
+                provider: 'generic',
+                category: 'agent-config',
+                severity: 'high',
+                confidence: 'medium',
+                file: target.displayPath,
+                absolutePath: target.absolutePath,
+                sourceKind: target.sourceKind,
+                line: loc.line,
+                column: col,
+                endColumn: endCol,
+                maskedMatch: masked,
+                maskedSnippet: '',
+                message: `Hardcoded secret value in ${jsonPath} (${masked}).`,
+                remediation: buildMcpRemediation(target, envKey),
+                autoFixable,
+                suggestedEnvVar: envKey,
+                jsonPath,
+                gitTracked,
+              },
+            });
+          }
+        }
+      }
+
+      // 2. Audit <rootPrefix>.<serverName>.args
+      const argsArr = serverConfig['args'];
+      if (Array.isArray(argsArr)) {
+        let searchFromLine = serverStartLine;
+        for (let idx = 0; idx < argsArr.length; idx++) {
+          const arg = argsArr[idx];
+          if (typeof arg !== 'string' || isEnvVarReference(arg)) continue;
+
+          const loc = findStringLocationInJson(lines, arg, {
+            afterAnchor: idx === 0 ? serverName : undefined,
+            startFromLine: searchFromLine,
+          });
+          searchFromLine = loc.line;
+
+          let detections = detectSecretsInCommand(arg, context, loc.line);
+          if (detections.length === 0 && idx > 0) {
+            const prevArg = argsArr[idx - 1];
+            if (typeof prevArg === 'string' && CLI_SECRET_FLAG_RE.test(prevArg.trim())) {
+              detections = detectSecretsInCommand(`${prevArg} ${arg}`, context, loc.line);
+            }
+          }
+
+          if (detections.length === 0) continue;
+
+          coveredLines.add(loc.line);
+          const rawLine = lines[loc.line - 1] ?? arg;
+          const jsonPath = `${rootPrefix}.${serverName}.args[${idx}]`;
+
+          for (const d of detections) {
+            recordLineSpan(loc.line, d.rawMatch, d.maskedMatch);
+            const suggested = d.suggestedEnvVar ?? 'API_TOKEN';
+            const severity: Severity = d.severity === 'critical' ? 'critical' : 'high';
+            const rawIdx = rawLine.indexOf(d.rawMatch);
+            const col = rawIdx !== -1 ? rawIdx + 1 : loc.column;
+            const endCol =
+              rawIdx !== -1 ? rawIdx + 1 + d.rawMatch.length : col + d.maskedMatch.length;
+            const occ = nextOcc(`AG-CFG-002\0${target.displayPath}\0${jsonPath}`);
+
+            pendingFindings.push({
+              rawLine,
+              fallback: d.maskedSnippet,
+              finding: {
+                id: computeFindingId('AG-CFG-002', target.displayPath, jsonPath, occ),
+                ruleId: 'AG-CFG-002',
+                ruleName: `Hardcoded ${d.ruleName} in MCP args`,
+                provider: d.provider,
+                category: 'agent-config',
+                severity,
+                confidence: d.confidence,
+                file: target.displayPath,
+                absolutePath: target.absolutePath,
+                sourceKind: target.sourceKind,
+                line: loc.line,
+                column: col,
+                endColumn: endCol,
+                maskedMatch: d.maskedMatch,
+                maskedSnippet: '',
+                message: `Hardcoded secret in ${jsonPath} (${d.maskedMatch}).`,
+                remediation: buildMcpRemediation(target, suggested),
+                autoFixable,
+                suggestedEnvVar: suggested,
+                jsonPath,
+                gitTracked,
+              },
+            });
+          }
+        }
+      }
+
+      // 3. Audit <rootPrefix>.<serverName>.headers
+      const headersObj = serverConfig['headers'];
+      if (isPlainObject(headersObj)) {
+        for (const [headerName, headerVal] of Object.entries(headersObj)) {
+          if (typeof headerVal !== 'string') continue;
+          const trimmedHeader = headerVal.trim();
+          if (isEnvVarReference(trimmedHeader)) continue;
+
+          const schemeMatch = AUTH_SCHEME_PREFIX_RE.exec(trimmedHeader);
+          const credValue = schemeMatch && schemeMatch[1] ? schemeMatch[1].trim() : trimmedHeader;
+          if (isEnvVarReference(credValue)) continue;
+
+          const loc = findStringLocationInJson(lines, headerVal, {
+            keyName: headerName,
+            afterAnchor: serverName,
+            startFromLine: serverStartLine,
+          });
+          const rawLine = lines[loc.line - 1] ?? `"${headerName}": "${headerVal}"`;
+          const jsonPath = `${rootPrefix}.${serverName}.headers.${headerName}`;
+          const defaultVar = deriveEnvVarFromName(headerName, 'API_TOKEN');
+
+          const detections = detectSecretsInLine(`${headerName}: ${headerVal}`, loc.line, context);
+          if (detections.length > 0) {
+            coveredLines.add(loc.line);
+            for (const det of detections) {
+              recordLineSpan(loc.line, det.rawMatch, det.maskedMatch);
+            }
+            const d = detections[0]!;
+            const suggested = d.suggestedEnvVar ?? defaultVar;
+            const severity: Severity = d.severity === 'critical' ? 'critical' : 'high';
+            const rawIdx = rawLine.indexOf(d.rawMatch);
+            const col = rawIdx !== -1 ? rawIdx + 1 : loc.column;
+            const endCol =
+              rawIdx !== -1 ? rawIdx + 1 + d.rawMatch.length : col + d.maskedMatch.length;
+            const occ = nextOcc(`AG-CFG-002\0${target.displayPath}\0${jsonPath}`);
+
+            pendingFindings.push({
+              rawLine,
+              fallback: `"${headerName}": "${d.maskedMatch}"`,
+              finding: {
+                id: computeFindingId('AG-CFG-002', target.displayPath, jsonPath, occ),
+                ruleId: 'AG-CFG-002',
+                ruleName: `Hardcoded ${d.ruleName} in MCP headers`,
+                provider: d.provider,
+                category: 'agent-config',
+                severity,
+                confidence: d.confidence,
+                file: target.displayPath,
+                absolutePath: target.absolutePath,
+                sourceKind: target.sourceKind,
+                line: loc.line,
+                column: col,
+                endColumn: endCol,
+                maskedMatch: d.maskedMatch,
+                maskedSnippet: '',
+                message: `Hardcoded secret in ${jsonPath} (${d.maskedMatch}).`,
+                remediation: buildMcpRemediation(target, suggested),
+                autoFixable,
+                suggestedEnvVar: suggested,
+                jsonPath,
+                gitTracked,
+              },
+            });
+            continue;
+          }
+
+          const minLen = schemeMatch !== null ? 8 : 12;
+          if (
+            (AUTH_HEADER_NAME_RE.test(headerName) || isSecretEnvKey(headerName)) &&
+            credValue.length >= minLen &&
+            !isLikelyFalsePositive(credValue, {
+              line: `${headerName}: ${headerVal}`,
+              filePath: target.displayPath,
+            })
+          ) {
+            coveredLines.add(loc.line);
+            const masked = maskSecret(credValue);
+            recordLineSpan(loc.line, credValue, masked);
+            const rawIdx = rawLine.indexOf(credValue);
+            const col = rawIdx !== -1 ? rawIdx + 1 : loc.column;
+            const endCol = rawIdx !== -1 ? rawIdx + 1 + credValue.length : col + masked.length;
+            const occ = nextOcc(`AG-CFG-002\0${target.displayPath}\0${jsonPath}`);
+
+            pendingFindings.push({
+              rawLine,
+              fallback: `"${headerName}": "${masked}"`,
+              finding: {
+                id: computeFindingId('AG-CFG-002', target.displayPath, jsonPath, occ),
+                ruleId: 'AG-CFG-002',
+                ruleName: 'Hardcoded secret in MCP headers',
+                provider: 'generic',
+                category: 'agent-config',
+                severity: 'high',
+                confidence: 'medium',
+                file: target.displayPath,
+                absolutePath: target.absolutePath,
+                sourceKind: target.sourceKind,
+                line: loc.line,
+                column: col,
+                endColumn: endCol,
+                maskedMatch: masked,
+                maskedSnippet: '',
+                message: `Hardcoded secret in ${jsonPath} (${masked}).`,
+                remediation: buildMcpRemediation(target, defaultVar),
+                autoFixable,
+                suggestedEnvVar: defaultVar,
+                jsonPath,
+                gitTracked,
+              },
+            });
+          }
+        }
+      }
+
+      // 4. Audit <rootPrefix>.<serverName>.url
+      const urlVal = serverConfig['url'];
+      if (typeof urlVal === 'string' && !isEnvVarReference(urlVal)) {
+        const loc = findStringLocationInJson(lines, urlVal, {
+          keyName: 'url',
+          afterAnchor: serverName,
+          startFromLine: serverStartLine,
+        });
+        const rawLine = lines[loc.line - 1] ?? `"url": "${urlVal}"`;
+        const jsonPath = `${rootPrefix}.${serverName}.url`;
+
+        const detections = detectSecretsInLine(urlVal, loc.line, context);
+        if (detections.length > 0) {
+          coveredLines.add(loc.line);
+          for (const d of detections) {
+            recordLineSpan(loc.line, d.rawMatch, d.maskedMatch);
+            const suggested = d.suggestedEnvVar ?? 'MCP_API_TOKEN';
+            const severity: Severity = d.severity === 'critical' ? 'critical' : 'high';
+            const rawIdx = rawLine.indexOf(d.rawMatch);
+            const col = rawIdx !== -1 ? rawIdx + 1 : loc.column;
+            const endCol =
+              rawIdx !== -1 ? rawIdx + 1 + d.rawMatch.length : col + d.maskedMatch.length;
+            const occ = nextOcc(`AG-CFG-002\0${target.displayPath}\0${jsonPath}`);
+
+            pendingFindings.push({
+              rawLine,
+              fallback: d.maskedSnippet,
+              finding: {
+                id: computeFindingId('AG-CFG-002', target.displayPath, jsonPath, occ),
+                ruleId: 'AG-CFG-002',
+                ruleName: `Hardcoded ${d.ruleName} in MCP url`,
+                provider: d.provider,
+                category: 'agent-config',
+                severity,
+                confidence: d.confidence,
+                file: target.displayPath,
+                absolutePath: target.absolutePath,
+                sourceKind: target.sourceKind,
+                line: loc.line,
+                column: col,
+                endColumn: endCol,
+                maskedMatch: d.maskedMatch,
+                maskedSnippet: '',
+                message: `Hardcoded secret in ${jsonPath} (${d.maskedMatch}).`,
+                remediation: buildMcpRemediation(target, suggested),
+                autoFixable,
+                suggestedEnvVar: suggested,
+                jsonPath,
+                gitTracked,
+              },
+            });
+          }
+        } else {
+          // Check inline user:pass@host credentials in URL
+          const userInfoMatch = URL_USERINFO_RE.exec(urlVal);
+          if (userInfoMatch && userInfoMatch[3]) {
+            const pass = userInfoMatch[3];
+            if (
+              !isEnvVarReference(pass) &&
+              pass.length >= 8 &&
+              !isLikelyFalsePositive(pass, { line: urlVal, filePath: target.displayPath })
+            ) {
+              coveredLines.add(loc.line);
+              const masked = maskSecret(pass);
+              recordLineSpan(loc.line, pass, masked);
+              const rawIdx = rawLine.indexOf(pass);
+              const col = rawIdx !== -1 ? rawIdx + 1 : loc.column;
+              const endCol = rawIdx !== -1 ? rawIdx + 1 + pass.length : col + masked.length;
+              const occ = nextOcc(`AG-CFG-002\0${target.displayPath}\0${jsonPath}`);
+
+              pendingFindings.push({
+                rawLine,
+                fallback: `"url": "${masked}"`,
+                finding: {
+                  id: computeFindingId('AG-CFG-002', target.displayPath, jsonPath, occ),
+                  ruleId: 'AG-CFG-002',
+                  ruleName: 'Hardcoded credentials in MCP url',
+                  provider: 'generic',
+                  category: 'agent-config',
+                  severity: 'high',
+                  confidence: 'high',
+                  file: target.displayPath,
+                  absolutePath: target.absolutePath,
+                  sourceKind: target.sourceKind,
+                  line: loc.line,
+                  column: col,
+                  endColumn: endCol,
+                  maskedMatch: masked,
+                  maskedSnippet: '',
+                  message: `Hardcoded URL credentials in ${jsonPath} (${masked}).`,
+                  remediation: buildMcpRemediation(target, 'MCP_URL_PASSWORD'),
+                  autoFixable,
+                  suggestedEnvVar: 'MCP_URL_PASSWORD',
+                  jsonPath,
+                  gitTracked,
+                },
+              });
+            }
+          }
+
+          // Check sensitive query parameters (?token=..., ?api_key=..., ?key=..., ?secret=...)
+          URL_SECRET_QUERY_RE.lastIndex = 0;
+          let qm: RegExpExecArray | null;
+          while ((qm = URL_SECRET_QUERY_RE.exec(urlVal)) !== null) {
+            const paramName = qm[1];
+            const paramVal = qm[2];
+            if (!paramName || !paramVal) continue;
+            if (isEnvVarReference(paramVal) || paramVal.length < 8) continue;
+            if (isLikelyFalsePositive(paramVal, { line: urlVal, filePath: target.displayPath })) {
+              continue;
+            }
+
+            coveredLines.add(loc.line);
+            const masked = maskSecret(paramVal);
+            recordLineSpan(loc.line, paramVal, masked);
+            const suggested = deriveEnvVarFromName(paramName, 'MCP_API_KEY');
+            const rawIdx = rawLine.indexOf(paramVal);
+            const col = rawIdx !== -1 ? rawIdx + 1 : loc.column;
+            const endCol = rawIdx !== -1 ? rawIdx + 1 + paramVal.length : col + masked.length;
+            const occ = nextOcc(`AG-CFG-002\0${target.displayPath}\0${jsonPath}`);
+
+            pendingFindings.push({
+              rawLine,
+              fallback: `"url": "...${paramName}=${masked}"`,
+              finding: {
+                id: computeFindingId('AG-CFG-002', target.displayPath, jsonPath, occ),
+                ruleId: 'AG-CFG-002',
+                ruleName: 'Hardcoded query credential in MCP url',
+                provider: 'generic',
+                category: 'agent-config',
+                severity: 'high',
+                confidence: 'medium',
+                file: target.displayPath,
+                absolutePath: target.absolutePath,
+                sourceKind: target.sourceKind,
+                line: loc.line,
+                column: col,
+                endColumn: endCol,
+                maskedMatch: masked,
+                maskedSnippet: '',
+                message: `Hardcoded query secret (${paramName}) in ${jsonPath} (${masked}).`,
+                remediation: buildMcpRemediation(target, suggested),
+                autoFixable,
+                suggestedEnvVar: suggested,
+                jsonPath,
+                gitTracked,
+              },
+            });
+          }
+        }
+      }
+    }
+  }
 }
 
 function detectInClaudeAllowEntry(
@@ -249,7 +856,8 @@ function detectInClaudeAllowEntry(
 
 /**
  * Audits `.claude/settings.local.json`, `.claude/settings.json`, `~/.claude.json`, etc.
- * Emits AG-CFG-001 on `permissions.allow[]` entries containing inline secrets.
+ * Emits AG-CFG-001 on `permissions.allow[]` entries containing inline secrets,
+ * and AG-CFG-002 on `mcpServers` and `projects.<path>.mcpServers` entries.
  * Falls back to line-by-line text scanning on malformed JSON with an INVALID_JSON warning.
  */
 export function auditClaudeSettings(
@@ -259,6 +867,7 @@ export function auditClaudeSettings(
 ): ConfigAuditResult {
   const findings: Finding[] = [];
   const warnings: ScanWarning[] = [];
+  const nextOcc = createOccurrenceCounter();
   const context: DetectContext = {
     filePath: target.displayPath,
     sourceKind: target.sourceKind,
@@ -273,7 +882,7 @@ export function auditClaudeSettings(
     });
     const fallbackDetections = detectSecretsInText(content, context);
     for (const d of fallbackDetections) {
-      findings.push(detectionToGenericFinding(d, target, gitTracked));
+      findings.push(detectionToGenericFinding(d, target, nextOcc, gitTracked));
     }
     return { findings, warnings };
   }
@@ -281,7 +890,7 @@ export function auditClaudeSettings(
   const lines = content.split(/\r?\n/);
   const coveredLines = new Set<number>();
   const extraSpansByLine = new Map<number, ExtraSecretSpan[]>();
-  const pendingClaudeFindings: Array<{ finding: Finding; rawLine: string; fallback: string }> = [];
+  const pendingClaudeFindings: PendingFinding[] = [];
 
   const recordLineSpan = (lineNum: number, rawMatch: string, masked: string): void => {
     const arr = extraSpansByLine.get(lineNum);
@@ -313,6 +922,7 @@ export function auditClaudeSettings(
 
         coveredLines.add(loc.line);
         const rawLine = lines[loc.line - 1] ?? entry;
+        const jsonPath = `permissions.allow[${idx}]`;
 
         for (const d of detections) {
           recordLineSpan(loc.line, d.rawMatch, d.maskedMatch);
@@ -320,12 +930,13 @@ export function auditClaudeSettings(
           const rawIdx = rawLine.indexOf(d.rawMatch);
           const col = rawIdx !== -1 ? rawIdx + 1 : loc.column;
           const endCol = rawIdx !== -1 ? rawIdx + 1 + d.rawMatch.length : col + d.maskedMatch.length;
+          const occ = nextOcc(`AG-CFG-001\0${target.displayPath}\0${jsonPath}`);
 
           pendingClaudeFindings.push({
             rawLine,
             fallback: d.maskedSnippet,
             finding: {
-              id: computeFindingId('AG-CFG-001', target.displayPath, loc.line, col, d.rawMatch),
+              id: computeFindingId('AG-CFG-001', target.displayPath, jsonPath, occ),
               ruleId: 'AG-CFG-001',
               ruleName: `${d.ruleName} in Claude allowlist`,
               provider: d.provider,
@@ -340,17 +951,30 @@ export function auditClaudeSettings(
               endColumn: endCol,
               maskedMatch: d.maskedMatch,
               maskedSnippet: '',
-              message: `${d.ruleName} hardcoded in Claude permissions.allow[${idx}] (${d.maskedMatch}).`,
-              remediation: `Parameterize with $${suggested} or remove from permissions.allow (auto-fixable via \`agent-guard fix\`).`,
+              message: `${d.ruleName} hardcoded in Claude ${jsonPath} (${d.maskedMatch}).`,
+              remediation: `Remove from permissions.allow or parameterize with $${suggested} (auto-fixable via \`agent-guard fix\`).`,
               autoFixable: true,
               suggestedEnvVar: suggested,
-              jsonPath: `permissions.allow[${idx}]`,
+              jsonPath,
               gitTracked,
             },
           });
         }
       }
     }
+
+    // Also audit mcpServers and projects.<path>.mcpServers (e.g., in ~/.claude.json)
+    auditMcpServerContainers(
+      parsed.value,
+      lines,
+      target,
+      context,
+      coveredLines,
+      recordLineSpan,
+      pendingClaudeFindings,
+      nextOcc,
+      gitTracked,
+    );
   }
 
   for (const item of pendingClaudeFindings) {
@@ -365,11 +989,11 @@ export function auditClaudeSettings(
     findings.push(item.finding);
   }
 
-  // Scan remaining non-allowlist lines (e.g., env/hooks/other fields) without duplicating allowlist lines
+  // Scan remaining non-allowlist/non-MCP lines without duplicating covered lines
   const textDetections = detectSecretsInText(content, context);
   for (const d of textDetections) {
     if (coveredLines.has(d.line)) continue;
-    findings.push(detectionToGenericFinding(d, target, gitTracked));
+    findings.push(detectionToGenericFinding(d, target, nextOcc, gitTracked));
   }
 
   return { findings, warnings };
@@ -377,8 +1001,9 @@ export function auditClaudeSettings(
 
 /**
  * Audits MCP config files (`mcp.json`, `.mcp.json`, `.cursor/mcp.json`, `.windsurf/mcp.json`,
- * `.claude/mcp.json`, `.vscode/mcp.json`, `~/.codeium/windsurf/mcp_config.json`).
- * Emits AG-CFG-002 on hardcoded secrets in `mcpServers.*.env.*` and `mcpServers.*.args[]`.
+ * `.claude/mcp.json`, `.vscode/mcp.json`, `~/.codeium/windsurf/mcp_config.json`,
+ * `claude_desktop_config.json`, and `~/.claude.json` `projects.*.mcpServers`).
+ * Emits AG-CFG-002 on hardcoded secrets in `env`, `args`, `headers`, and `url`.
  * Falls back to line-by-line text scanning on malformed JSON with an INVALID_JSON warning.
  */
 export function auditMcpConfig(
@@ -388,6 +1013,7 @@ export function auditMcpConfig(
 ): ConfigAuditResult {
   const findings: Finding[] = [];
   const warnings: ScanWarning[] = [];
+  const nextOcc = createOccurrenceCounter();
   const context: DetectContext = {
     filePath: target.displayPath,
     sourceKind: target.sourceKind,
@@ -402,7 +1028,7 @@ export function auditMcpConfig(
     });
     const fallbackDetections = detectSecretsInText(content, context);
     for (const d of fallbackDetections) {
-      findings.push(detectionToGenericFinding(d, target, gitTracked));
+      findings.push(detectionToGenericFinding(d, target, nextOcc, gitTracked));
     }
     return { findings, warnings };
   }
@@ -410,7 +1036,7 @@ export function auditMcpConfig(
   const lines = content.split(/\r?\n/);
   const coveredLines = new Set<number>();
   const extraSpansByLine = new Map<number, ExtraSecretSpan[]>();
-  const pendingMcpFindings: Array<{ finding: Finding; rawLine: string; fallback: string }> = [];
+  const pendingMcpFindings: PendingFinding[] = [];
 
   const recordLineSpan = (lineNum: number, rawMatch: string, masked: string): void => {
     const arr = extraSpansByLine.get(lineNum);
@@ -422,195 +1048,17 @@ export function auditMcpConfig(
   };
 
   if (isPlainObject(parsed.value)) {
-    const serverContainers: Array<{ rootKey: string; container: Record<string, unknown> }> = [];
-    if (isPlainObject(parsed.value['mcpServers'])) {
-      serverContainers.push({
-        rootKey: 'mcpServers',
-        container: parsed.value['mcpServers'],
-      });
-    }
-    if (isPlainObject(parsed.value['servers'])) {
-      serverContainers.push({
-        rootKey: 'servers',
-        container: parsed.value['servers'],
-      });
-    }
-
-    for (const { rootKey, container } of serverContainers) {
-      for (const [serverName, serverConfig] of Object.entries(container)) {
-        if (!isPlainObject(serverConfig)) continue;
-
-        // 1. Audit mcpServers.<serverName>.env
-        const envObj = serverConfig['env'];
-        if (isPlainObject(envObj)) {
-          for (const [envKey, envVal] of Object.entries(envObj)) {
-            if (typeof envVal !== 'string' || isEnvVarReference(envVal)) continue;
-
-            const loc = findStringLocationInJson(lines, envVal, {
-              keyName: envKey,
-              afterAnchor: serverName,
-            });
-            const rawLine = lines[loc.line - 1] ?? `"${envKey}": "${envVal}"`;
-
-            const detections = detectSecretsInLine(`${envKey}=${envVal}`, loc.line, context);
-            if (detections.length > 0) {
-              coveredLines.add(loc.line);
-              for (const det of detections) {
-                recordLineSpan(loc.line, det.rawMatch, det.maskedMatch);
-              }
-              // Pick the highest-severity / first provider detection
-              const d = detections[0]!;
-              const severity: Severity = d.severity === 'critical' ? 'critical' : 'high';
-              const rawIdx = rawLine.indexOf(d.rawMatch);
-              const col = rawIdx !== -1 ? rawIdx + 1 : loc.column;
-              const endCol =
-                rawIdx !== -1 ? rawIdx + 1 + d.rawMatch.length : col + d.maskedMatch.length;
-
-              pendingMcpFindings.push({
-                rawLine,
-                fallback: `"${envKey}": "${d.maskedMatch}"`,
-                finding: {
-                  id: computeFindingId('AG-CFG-002', target.displayPath, loc.line, col, d.rawMatch),
-                  ruleId: 'AG-CFG-002',
-                  ruleName: `Hardcoded ${d.ruleName} in MCP config`,
-                  provider: d.provider,
-                  category: 'agent-config',
-                  severity,
-                  confidence: d.confidence,
-                  file: target.displayPath,
-                  absolutePath: target.absolutePath,
-                  sourceKind: target.sourceKind,
-                  line: loc.line,
-                  column: col,
-                  endColumn: endCol,
-                  maskedMatch: d.maskedMatch,
-                  maskedSnippet: '',
-                  message: `Hardcoded secret in ${rootKey}.${serverName}.env.${envKey} (${d.maskedMatch}).`,
-                  remediation: `Replace literal value with \${env:${envKey}} (auto-fixable via \`agent-guard fix\`).`,
-                  autoFixable: true,
-                  suggestedEnvVar: envKey,
-                  jsonPath: `${rootKey}.${serverName}.env.${envKey}`,
-                  gitTracked,
-                },
-              });
-              continue;
-            }
-
-            // Secret-looking env key with non-placeholder value >= 12 chars
-            if (
-              SECRET_ENV_KEY_RE.test(envKey) &&
-              envVal.trim().length >= 12 &&
-              !isLikelyFalsePositive(envVal, {
-                line: `${envKey}=${envVal}`,
-                filePath: target.displayPath,
-              })
-            ) {
-              coveredLines.add(loc.line);
-              const masked = maskSecret(envVal);
-              recordLineSpan(loc.line, envVal, masked);
-              const rawIdx = rawLine.indexOf(envVal);
-              const col = rawIdx !== -1 ? rawIdx + 1 : loc.column;
-              const endCol = rawIdx !== -1 ? rawIdx + 1 + envVal.length : col + masked.length;
-
-              pendingMcpFindings.push({
-                rawLine,
-                fallback: `"${envKey}": "${masked}"`,
-                finding: {
-                  id: computeFindingId('AG-CFG-002', target.displayPath, loc.line, col, envVal),
-                  ruleId: 'AG-CFG-002',
-                  ruleName: 'Hardcoded secret in MCP env config',
-                  provider: 'generic',
-                  category: 'agent-config',
-                  severity: 'high',
-                  confidence: 'medium',
-                  file: target.displayPath,
-                  absolutePath: target.absolutePath,
-                  sourceKind: target.sourceKind,
-                  line: loc.line,
-                  column: col,
-                  endColumn: endCol,
-                  maskedMatch: masked,
-                  maskedSnippet: '',
-                  message: `Hardcoded secret value in ${rootKey}.${serverName}.env.${envKey} (${masked}).`,
-                  remediation: `Replace literal value with \${env:${envKey}} (auto-fixable via \`agent-guard fix\`).`,
-                  autoFixable: true,
-                  suggestedEnvVar: envKey,
-                  jsonPath: `${rootKey}.${serverName}.env.${envKey}`,
-                  gitTracked,
-                },
-              });
-            }
-          }
-        }
-
-        // 2. Audit mcpServers.<serverName>.args
-        const argsArr = serverConfig['args'];
-        if (Array.isArray(argsArr)) {
-          let searchFromLine = 1;
-          for (let idx = 0; idx < argsArr.length; idx++) {
-            const arg = argsArr[idx];
-            if (typeof arg !== 'string' || isEnvVarReference(arg)) continue;
-
-            const loc = findStringLocationInJson(lines, arg, {
-              afterAnchor: idx === 0 ? serverName : undefined,
-              startFromLine: searchFromLine,
-            });
-            searchFromLine = loc.line;
-
-            let detections = detectSecretsInCommand(arg, context, loc.line);
-            if (detections.length === 0 && idx > 0) {
-              const prevArg = argsArr[idx - 1];
-              if (typeof prevArg === 'string' && CLI_SECRET_FLAG_RE.test(prevArg.trim())) {
-                detections = detectSecretsInCommand(`${prevArg} ${arg}`, context, loc.line);
-              }
-            }
-
-            if (detections.length === 0) continue;
-
-            coveredLines.add(loc.line);
-            const rawLine = lines[loc.line - 1] ?? arg;
-
-            for (const d of detections) {
-              recordLineSpan(loc.line, d.rawMatch, d.maskedMatch);
-              const suggested = d.suggestedEnvVar ?? 'API_TOKEN';
-              const severity: Severity = d.severity === 'critical' ? 'critical' : 'high';
-              const rawIdx = rawLine.indexOf(d.rawMatch);
-              const col = rawIdx !== -1 ? rawIdx + 1 : loc.column;
-              const endCol =
-                rawIdx !== -1 ? rawIdx + 1 + d.rawMatch.length : col + d.maskedMatch.length;
-
-              pendingMcpFindings.push({
-                rawLine,
-                fallback: d.maskedSnippet,
-                finding: {
-                  id: computeFindingId('AG-CFG-002', target.displayPath, loc.line, col, d.rawMatch),
-                  ruleId: 'AG-CFG-002',
-                  ruleName: `Hardcoded ${d.ruleName} in MCP args`,
-                  provider: d.provider,
-                  category: 'agent-config',
-                  severity,
-                  confidence: d.confidence,
-                  file: target.displayPath,
-                  absolutePath: target.absolutePath,
-                  sourceKind: target.sourceKind,
-                  line: loc.line,
-                  column: col,
-                  endColumn: endCol,
-                  maskedMatch: d.maskedMatch,
-                  maskedSnippet: '',
-                  message: `Hardcoded secret in ${rootKey}.${serverName}.args[${idx}] (${d.maskedMatch}).`,
-                  remediation: `Replace literal secret with \${env:${suggested}} (auto-fixable via \`agent-guard fix\`).`,
-                  autoFixable: true,
-                  suggestedEnvVar: suggested,
-                  jsonPath: `${rootKey}.${serverName}.args[${idx}]`,
-                  gitTracked,
-                },
-              });
-            }
-          }
-        }
-      }
-    }
+    auditMcpServerContainers(
+      parsed.value,
+      lines,
+      target,
+      context,
+      coveredLines,
+      recordLineSpan,
+      pendingMcpFindings,
+      nextOcc,
+      gitTracked,
+    );
   }
 
   for (const item of pendingMcpFindings) {
@@ -625,11 +1073,11 @@ export function auditMcpConfig(
     findings.push(item.finding);
   }
 
-  // Scan any remaining lines not covered by AG-CFG-002 (e.g., headers, url with embedded credentials)
+  // Scan any remaining lines not covered by AG-CFG-002
   const textDetections = detectSecretsInText(content, context);
   for (const d of textDetections) {
     if (coveredLines.has(d.line)) continue;
-    findings.push(detectionToGenericFinding(d, target, gitTracked));
+    findings.push(detectionToGenericFinding(d, target, nextOcc, gitTracked));
   }
 
   return { findings, warnings };

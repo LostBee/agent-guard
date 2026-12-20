@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
   isGitIgnored,
+  resolveGitDir,
   resolveGitRoot,
   safeReadTextFile,
   scan,
@@ -22,17 +23,10 @@ import {
 } from './backup.js';
 import { fixClaudeConfigs } from './fix-claude.js';
 import { fixMcpConfigs } from './fix-mcp.js';
-import { GITIGNORE_HEADER, harden } from './harden.js';
+import { GITIGNORE_ENTRIES, GITIGNORE_HEADER, harden } from './harden.js';
 import { manageHook } from './hook.js';
 
 export { harden, manageHook };
-
-const FIX_GITIGNORE_ENTRIES: readonly string[] = [
-  '.claude/settings.local.json',
-  '.env',
-  '.env.*',
-  '!.env.example',
-];
 
 const EXAMPLE_ENV_FILES = new Set(['.env.example', '.env.sample', '.env.template']);
 
@@ -86,6 +80,7 @@ function fixGitignore(
   if (!repoRoot) {
     return { actions, warnings, backupPaths, fixed: false };
   }
+  const gitDir = resolveGitDir(rootPath);
 
   const { unignoredClaudeLocal, unignoredEnv } = findUnignoredSensitiveFiles(rootPath, repoRoot);
   if (!unignoredClaudeLocal && !unignoredEnv) {
@@ -112,7 +107,7 @@ function fixGitignore(
   }
 
   const existingLines = new Set(existingContent.split(/\r?\n/).map((line) => line.trim()));
-  const missing = FIX_GITIGNORE_ENTRIES.filter((line) => !existingLines.has(line));
+  const missing = GITIGNORE_ENTRIES.filter((line) => !existingLines.has(line));
 
   if (missing.length === 0) {
     return { actions, warnings, backupPaths, fixed: false };
@@ -134,7 +129,13 @@ function fixGitignore(
   let backupPath: string | undefined;
   if (!dryRun) {
     if (exists && !noBackup) {
-      backupPath = createBackup(gitignorePath);
+      backupPath = createBackup(gitignorePath, {
+        rootPath,
+        repoRoot,
+        gitDir,
+        backupDir: options.backupDir,
+        homeDir: options.homeDir,
+      });
       if (backupPath) {
         backupPaths.push(backupPath);
       }

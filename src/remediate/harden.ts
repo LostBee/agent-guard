@@ -16,6 +16,8 @@ import {
 } from '../types.js';
 import {
   detectEol,
+  detectJsonIndent,
+  hasJsonComments,
   isPlainObject,
   writeTextFileAtomic,
   type LineEnding,
@@ -34,25 +36,37 @@ export const CLAUDE_DENY_RULES: readonly string[] = [
   'Read(.env.secret*)',
   'Read(**/.env)',
   'Read(**/.env.local)',
+  'Read(**/.env.development*)',
   'Read(**/.env.production*)',
+  'Read(**/.env.staging*)',
+  'Read(**/.env.test.local)',
+  'Read(**/.env.secret*)',
   'Edit(.env)',
   'Edit(.env.local)',
   'Edit(.env.production*)',
+  'Edit(**/.env)',
+  'Edit(**/.env.local)',
+  'Edit(**/.env.production*)',
+  'Edit(**/.env.staging*)',
+  'Edit(**/.env.development*)',
   'Bash(cat .env*)',
   'Bash(head * .env*)',
   'Bash(tail * .env*)',
   'Bash(less .env*)',
   'Bash(grep * .env*)',
-  'Bash(printenv*)',
-  'Bash(env)',
-  'Bash(export -p*)',
   'Bash(Get-Content *.env*)',
   'Bash(type *.env*)',
 ];
 
+export const CLAUDE_STRICT_DENY_RULES: readonly string[] = [
+  'Bash(env)',
+  'Bash(printenv*)',
+  'Bash(export -p*)',
+];
+
 export const GITIGNORE_HEADER = '# agent-guard: protect AI agent local state and env secrets';
 
-export const GITIGNORE_BASE_ENTRIES: readonly string[] = [
+export const GITIGNORE_ENTRIES: readonly string[] = [
   '.claude/settings.local.json',
   '.env',
   '.env.*',
@@ -60,6 +74,8 @@ export const GITIGNORE_BASE_ENTRIES: readonly string[] = [
   '!.env.sample',
   '!.env.template',
 ];
+
+export const GITIGNORE_BASE_ENTRIES: readonly string[] = GITIGNORE_ENTRIES;
 
 export const CODEX_GITIGNORE_ENTRIES: readonly string[] = [
   '.codex/.env',
@@ -220,16 +236,20 @@ function hardenLineFile(
 function hardenClaudeSettings(
   rootPath: string,
   dryRun: boolean,
+  strict: boolean,
   warnings: ScanWarning[],
 ): HardenAction {
   const absolutePath = path.join(rootPath, '.claude', 'settings.json');
   const displayPath = toPosixRelative(rootPath, absolutePath);
   const exists = fs.existsSync(absolutePath);
+  const requiredRules = strict
+    ? [...CLAUDE_DENY_RULES, ...CLAUDE_STRICT_DENY_RULES]
+    : [...CLAUDE_DENY_RULES];
 
   if (!exists) {
     const doc = {
       permissions: {
-        deny: [...CLAUDE_DENY_RULES],
+        deny: requiredRules,
       },
     };
     if (!dryRun) {
@@ -240,8 +260,8 @@ function hardenClaudeSettings(
       absolutePath,
       tool: 'claude',
       kind: 'create',
-      addedEntries: [...CLAUDE_DENY_RULES],
-      description: `Create ${displayPath} with ${CLAUDE_DENY_RULES.length} .env deny rules`,
+      addedEntries: requiredRules,
+      description: `Create ${displayPath} with ${requiredRules.length} .env deny rules`,
       applied: !dryRun,
     };
   }
@@ -262,6 +282,7 @@ function hardenClaudeSettings(
     };
   }
 
+  const commentsPresent = hasJsonComments(read.content);
   const parsed = parseJsonc<unknown>(read.content);
   if (!parsed.ok || !isPlainObject(parsed.value)) {
     warnings.push({
@@ -294,7 +315,7 @@ function hardenClaudeSettings(
     existingDeny.filter((item): item is string => typeof item === 'string'),
   );
 
-  const missing = CLAUDE_DENY_RULES.filter((rule) => !existingSet.has(rule));
+  const missing = requiredRules.filter((rule) => !existingSet.has(rule));
   if (missing.length === 0) {
     return {
       file: displayPath,
@@ -309,9 +330,18 @@ function hardenClaudeSettings(
 
   permissions['deny'] = [...existingDeny, ...missing];
 
+  if (commentsPresent) {
+    warnings.push({
+      code: 'COMMENTS_STRIPPED',
+      file: displayPath,
+      message: `JSONC comments in ${displayPath} were stripped when writing hardened JSON.`,
+    });
+  }
+
   if (!dryRun) {
     const eol = read.eol ?? detectEol(read.content);
-    writeTextFileAtomic(absolutePath, `${JSON.stringify(rootObj, null, 2)}\n`, eol);
+    const indent = detectJsonIndent(read.content);
+    writeTextFileAtomic(absolutePath, `${JSON.stringify(rootObj, null, indent)}\n`, eol);
   }
 
   return {
@@ -328,6 +358,7 @@ function hardenClaudeSettings(
 export async function harden(options: HardenOptions): Promise<HardenResult> {
   const rootPath = path.resolve(options.targetPath);
   const dryRun = Boolean(options.dryRun);
+  const strict = Boolean(options.strict);
   const warnings: ScanWarning[] = [];
   const actions: HardenAction[] = [];
 
@@ -350,8 +381,8 @@ export async function harden(options: HardenOptions): Promise<HardenResult> {
 
   // 1. Always harden .gitignore (including Codex entries when codex is enabled).
   const gitignoreEntries = tools.includes('codex')
-    ? [...GITIGNORE_BASE_ENTRIES, ...CODEX_GITIGNORE_ENTRIES]
-    : [...GITIGNORE_BASE_ENTRIES];
+    ? [...GITIGNORE_ENTRIES, ...CODEX_GITIGNORE_ENTRIES]
+    : [...GITIGNORE_ENTRIES];
 
   actions.push(
     hardenLineFile(
@@ -369,7 +400,7 @@ export async function harden(options: HardenOptions): Promise<HardenResult> {
   for (const tool of tools) {
     switch (tool) {
       case 'claude':
-        actions.push(hardenClaudeSettings(rootPath, dryRun, warnings));
+        actions.push(hardenClaudeSettings(rootPath, dryRun, strict, warnings));
         break;
       case 'cursor':
         actions.push(

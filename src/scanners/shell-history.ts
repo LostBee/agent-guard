@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { Finding, ScanWarning } from '../types.js';
 import { computeFindingId, detectSecretsInCommand } from '../detectors/index.js';
 import {
+  createOccurrenceCounter,
   DEFAULT_MAX_FILE_SIZE_BYTES,
   formatHomeDisplayPath,
   safeReadTailTextFile,
@@ -247,6 +248,8 @@ export function scanShellHistory(options?: {
       }
     }
 
+    const nextOcc = createOccurrenceCounter();
+
     for (const entry of commands) {
       const detections = detectSecretsInCommand(
         entry.command,
@@ -258,8 +261,9 @@ export function scanShellHistory(options?: {
       );
 
       for (const d of detections) {
+        const occ = nextOcc(`${d.ruleId}\0${target.displayPath}\0${d.maskedMatch}`);
         findings.push({
-          id: computeFindingId(d.ruleId, target.displayPath, d.line, d.column, d.rawMatch),
+          id: computeFindingId(d.ruleId, target.displayPath, d.maskedMatch, occ),
           ruleId: d.ruleId,
           ruleName: d.ruleName,
           provider: d.provider,

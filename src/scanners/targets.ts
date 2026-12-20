@@ -28,6 +28,18 @@ export const SKIP_DIRS: ReadonlySet<string> = new Set([
 ]);
 
 const CURSOR_RULE_EXTS = new Set(['.mdc', '.md', '.txt']);
+const BAK_SUFFIX_RE = /\.bak(?:\.[^./\\]+)*$/i;
+const CLAUDE_SUBDIR_RE = /(?:^|\/)\.claude\/(?:hooks|commands|agents)\//i;
+
+export function isBakFile(fileName: string): boolean {
+  return BAK_SUFFIX_RE.test(fileName);
+}
+
+export function stripBakSuffix(filePath: string): string | null {
+  if (!BAK_SUFFIX_RE.test(filePath)) return null;
+  const stripped = filePath.replace(BAK_SUFFIX_RE, '');
+  return stripped.length > 0 ? stripped : null;
+}
 
 export function isEnvFile(fileName: string): boolean {
   const lower = fileName.toLowerCase();
@@ -85,12 +97,7 @@ export function isMcpConfigPath(posixRelPath: string): boolean {
   );
 }
 
-/**
- * Classifies a repo-relative POSIX path into a ScanTarget SourceKind,
- * or returns null if it is not a recognized AI config / env target.
- */
-export function classifyTargetPath(posixRelPath: string): SourceKind | null {
-  const norm = posixRelPath.replace(/^\.\//, '');
+function classifyDirectTargetPath(norm: string): SourceKind | null {
   const parts = norm.split('/');
   const base = parts[parts.length - 1] ?? '';
   const lowerBase = base.toLowerCase();
@@ -98,6 +105,9 @@ export function classifyTargetPath(posixRelPath: string): SourceKind | null {
 
   // Root or nested .claude/*
   if (lowerNorm.startsWith('.claude/') || lowerNorm.includes('/.claude/')) {
+    if (CLAUDE_SUBDIR_RE.test(lowerNorm)) {
+      return 'agent-instructions';
+    }
     if (lowerBase === 'mcp.json') return 'mcp-config';
     if (lowerBase.endsWith('.json')) return 'claude-settings';
     return null;
@@ -158,6 +168,24 @@ export function classifyTargetPath(posixRelPath: string): SourceKind | null {
   }
 
   if (isEnvFile(base)) return 'env-file';
+
+  return null;
+}
+
+/**
+ * Classifies a repo-relative POSIX path into a ScanTarget SourceKind,
+ * or returns null if it is not a recognized AI config / env target.
+ * Also recognizes working-tree `*.bak` / `*.bak.*` copies of AI configs and `.env*` files.
+ */
+export function classifyTargetPath(posixRelPath: string): SourceKind | null {
+  const norm = posixRelPath.replace(/^\.\//, '');
+  const direct = classifyDirectTargetPath(norm);
+  if (direct !== null) return direct;
+
+  const stripped = stripBakSuffix(norm);
+  if (stripped !== null) {
+    return classifyDirectTargetPath(stripped);
+  }
 
   return null;
 }
@@ -250,8 +278,13 @@ function walkSpecialDir(
   }
 }
 
-export function discoverLocalTargets(rootPath: string, warnings?: ScanWarning[]): ScanTarget[] {
+export function discoverLocalTargets(
+  rootPath: string,
+  warnings?: ScanWarning[],
+  options?: { allFiles?: boolean },
+): ScanTarget[] {
   const resolvedRoot = path.resolve(rootPath);
+  const allFiles = Boolean(options?.allFiles);
   let rootStat: fs.Stats;
   try {
     rootStat = fs.statSync(resolvedRoot);
@@ -295,6 +328,8 @@ export function discoverLocalTargets(rootPath: string, warnings?: ScanWarning[])
     '.github',
   ]);
 
+  const maxWalkDepth = allFiles ? 20 : 4;
+
   function walk(currentDir: string, depth: number): void {
     const realDir = safeRealpath(currentDir, warnings);
     if (!realDir || visitedDirs.has(realDir)) return;
@@ -331,7 +366,7 @@ export function discoverLocalTargets(rootPath: string, warnings?: ScanWarning[])
 
         if (SPECIAL_CONFIG_DIRS.has(name)) {
           // Only descend into special config dirs at root (or depth <= 2 for monorepo packages)
-          if (depth <= 2) {
+          if (depth <= 2 || allFiles) {
             walkSpecialDir(resolvedRoot, abs, visitedDirs, results, warnings, 4);
           }
           continue;
@@ -340,8 +375,8 @@ export function discoverLocalTargets(rootPath: string, warnings?: ScanWarning[])
         // Skip other hidden directories (e.g., .idea, .cache) during general walk
         if (name.startsWith('.')) continue;
 
-        // Walk normal subdirectories up to depth 4 (for **/CLAUDE.md, **/AGENTS.md, depth <= 2 .env*)
-        if (depth < 4) {
+        // Walk normal subdirectories up to maxWalkDepth
+        if (depth < maxWalkDepth) {
           walk(abs, depth + 1);
         }
         continue;
@@ -349,11 +384,12 @@ export function discoverLocalTargets(rootPath: string, warnings?: ScanWarning[])
 
       if (isFile) {
         const rel = toPosixRelative(resolvedRoot, abs);
-        const lower = name.toLowerCase();
+        const effectiveName = stripBakSuffix(name) ?? name;
+        const lower = effectiveName.toLowerCase();
 
-        // Depth-aware discovery rules per spec §5.2
+        // Depth-aware discovery rules per spec §5.2 (including *.bak / *.bak.* copies)
         if (lower === 'claude.md' || lower === 'claude.local.md' || lower === 'agents.md') {
-          if (depth <= 4 && !results.has(abs)) {
+          if ((depth <= 4 || allFiles) && !results.has(abs)) {
             results.set(abs, {
               absolutePath: abs,
               displayPath: rel,
@@ -363,8 +399,8 @@ export function discoverLocalTargets(rootPath: string, warnings?: ScanWarning[])
           continue;
         }
 
-        if (isEnvFile(name)) {
-          if (depth <= 2 && !results.has(abs)) {
+        if (isEnvFile(effectiveName)) {
+          if ((depth <= 2 || allFiles) && !results.has(abs)) {
             results.set(abs, {
               absolutePath: abs,
               displayPath: rel,
@@ -375,7 +411,7 @@ export function discoverLocalTargets(rootPath: string, warnings?: ScanWarning[])
         }
 
         // Root-level (and monorepo package root <= 2) MCP & rule files
-        if (depth <= 2) {
+        if (depth <= 2 || allFiles) {
           if (lower === '.mcp.json' || lower === 'mcp.json') {
             if (!results.has(abs)) {
               results.set(abs, {
@@ -407,6 +443,15 @@ export function discoverLocalTargets(rootPath: string, warnings?: ScanWarning[])
             continue;
           }
         }
+
+        if (allFiles && !results.has(abs)) {
+          const kind = classifyTargetPath(rel) ?? 'other';
+          results.set(abs, {
+            absolutePath: abs,
+            displayPath: rel,
+            sourceKind: kind,
+          });
+        }
       }
     }
   }
@@ -418,6 +463,59 @@ export function discoverLocalTargets(rootPath: string, warnings?: ScanWarning[])
   );
 }
 
+function walkGlobalSubdir(
+  resolvedHome: string,
+  dirPath: string,
+  sourceKind: SourceKind,
+  visitedDirs: Set<string>,
+  seen: Set<string>,
+  targets: ScanTarget[],
+  maxSubDepth: number = 4,
+): void {
+  const realDir = safeRealpath(dirPath);
+  if (!realDir || visitedDirs.has(realDir)) return;
+  visitedDirs.add(realDir);
+
+  const entries = safeReaddir(dirPath);
+  if (!entries) return;
+
+  for (const entry of entries) {
+    const abs = path.join(dirPath, entry.name);
+    let isDir = entry.isDirectory();
+    let isFile = entry.isFile();
+    if (entry.isSymbolicLink()) {
+      try {
+        const st = fs.statSync(abs);
+        isDir = st.isDirectory();
+        isFile = st.isFile();
+      } catch {
+        continue;
+      }
+    }
+
+    if (isDir) {
+      if (SKIP_DIRS.has(entry.name)) continue;
+      if (maxSubDepth > 0) {
+        walkGlobalSubdir(resolvedHome, abs, sourceKind, visitedDirs, seen, targets, maxSubDepth - 1);
+      }
+      continue;
+    }
+
+    if (isFile) {
+      const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
+      if (!seen.has(key)) {
+        seen.add(key);
+        targets.push({
+          absolutePath: abs,
+          displayPath: formatHomeDisplayPath(resolvedHome, abs),
+          sourceKind,
+          isGlobal: true,
+        });
+      }
+    }
+  }
+}
+
 export function discoverGlobalTargets(
   homeDir?: string,
   env?: Record<string, string | undefined>,
@@ -426,28 +524,63 @@ export function discoverGlobalTargets(
   // If homeDir was explicitly provided without env, avoid leaking host process.env into test runs
   const resolvedEnv = env ?? (homeDir ? {} : process.env);
 
-  const candidates: Array<{ relParts: string[]; sourceKind: SourceKind }> = [
-    { relParts: ['.claude', 'settings.json'], sourceKind: 'claude-settings' },
-    { relParts: ['.claude', 'settings.local.json'], sourceKind: 'claude-settings' },
-    { relParts: ['.claude.json'], sourceKind: 'claude-settings' },
-    { relParts: ['.cursor', 'mcp.json'], sourceKind: 'mcp-config' },
-    { relParts: ['.cursor', 'settings.json'], sourceKind: 'cursor-config' },
-    { relParts: ['.codex', 'config.toml'], sourceKind: 'codex-config' },
-    { relParts: ['.codex', 'auth.json'], sourceKind: 'codex-config' },
-    { relParts: ['.codeium', 'windsurf', 'mcp_config.json'], sourceKind: 'mcp-config' },
-    { relParts: ['.windsurf', 'mcp.json'], sourceKind: 'mcp-config' },
+  const candidates: Array<{ absPath: string; sourceKind: SourceKind }> = [
+    { absPath: path.join(resolvedHome, '.claude', 'settings.json'), sourceKind: 'claude-settings' },
+    { absPath: path.join(resolvedHome, '.claude', 'settings.local.json'), sourceKind: 'claude-settings' },
+    { absPath: path.join(resolvedHome, '.claude.json'), sourceKind: 'claude-settings' },
+    { absPath: path.join(resolvedHome, '.cursor', 'mcp.json'), sourceKind: 'mcp-config' },
+    { absPath: path.join(resolvedHome, '.cursor', 'settings.json'), sourceKind: 'cursor-config' },
+    { absPath: path.join(resolvedHome, '.codex', 'config.toml'), sourceKind: 'codex-config' },
+    { absPath: path.join(resolvedHome, '.codex', 'auth.json'), sourceKind: 'codex-config' },
+    { absPath: path.join(resolvedHome, '.codeium', 'windsurf', 'mcp_config.json'), sourceKind: 'mcp-config' },
+    { absPath: path.join(resolvedHome, '.windsurf', 'mcp.json'), sourceKind: 'mcp-config' },
   ];
+
+  // Claude Desktop config across Windows, macOS, and Linux
+  const appData = resolvedEnv['APPDATA'];
+  if (appData && appData.trim().length > 0) {
+    candidates.push({
+      absPath: path.join(path.resolve(appData), 'Claude', 'claude_desktop_config.json'),
+      sourceKind: 'claude-desktop-config',
+    });
+  }
+  candidates.push({
+    absPath: path.join(resolvedHome, 'AppData', 'Roaming', 'Claude', 'claude_desktop_config.json'),
+    sourceKind: 'claude-desktop-config',
+  });
+  candidates.push({
+    absPath: path.join(
+      resolvedHome,
+      'Library',
+      'Application Support',
+      'Claude',
+      'claude_desktop_config.json',
+    ),
+    sourceKind: 'claude-desktop-config',
+  });
+  const xdgConfigHome = resolvedEnv['XDG_CONFIG_HOME'];
+  if (xdgConfigHome && xdgConfigHome.trim().length > 0) {
+    candidates.push({
+      absPath: path.join(path.resolve(xdgConfigHome), 'Claude', 'claude_desktop_config.json'),
+      sourceKind: 'claude-desktop-config',
+    });
+  }
+  candidates.push({
+    absPath: path.join(resolvedHome, '.config', 'Claude', 'claude_desktop_config.json'),
+    sourceKind: 'claude-desktop-config',
+  });
 
   const seen = new Set<string>();
   const targets: ScanTarget[] = [];
 
   for (const c of candidates) {
-    const abs = path.join(resolvedHome, ...c.relParts);
-    if (seen.has(abs)) continue;
+    const abs = path.resolve(c.absPath);
+    const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
+    if (seen.has(key)) continue;
     try {
       const st = fs.statSync(abs);
       if (st.isFile()) {
-        seen.add(abs);
+        seen.add(key);
         targets.push({
           absolutePath: abs,
           displayPath: formatHomeDisplayPath(resolvedHome, abs),
@@ -460,25 +593,24 @@ export function discoverGlobalTargets(
     }
   }
 
-  // Optional Windows APPDATA Claude Desktop config if explicitly present in env
-  const appData = resolvedEnv['APPDATA'];
-  if (appData) {
-    const claudeDesktop = path.join(appData, 'Claude', 'claude_desktop_config.json');
-    if (!seen.has(claudeDesktop)) {
-      try {
-        const st = fs.statSync(claudeDesktop);
-        if (st.isFile()) {
-          seen.add(claudeDesktop);
-          targets.push({
-            absolutePath: claudeDesktop,
-            displayPath: formatHomeDisplayPath(resolvedHome, claudeDesktop),
-            sourceKind: 'mcp-config',
-            isGlobal: true,
-          });
-        }
-      } catch {
-        // skip
+  // Global Claude Code hooks, commands, and agents (~/.claude/{hooks,commands,agents}/**)
+  const visitedGlobalDirs = new Set<string>();
+  for (const sub of ['hooks', 'commands', 'agents']) {
+    const subDir = path.join(resolvedHome, '.claude', sub);
+    try {
+      if (fs.statSync(subDir).isDirectory()) {
+        walkGlobalSubdir(
+          resolvedHome,
+          subDir,
+          'agent-instructions',
+          visitedGlobalDirs,
+          seen,
+          targets,
+          4,
+        );
       }
+    } catch {
+      // Directory does not exist; skip silently
     }
   }
 

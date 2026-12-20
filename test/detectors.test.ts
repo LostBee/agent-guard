@@ -22,11 +22,11 @@ const DEFAULT_CTX: DetectContext = {
 };
 
 describe('Rule registry', () => {
-  it('registers all 21 secret rules and 7 config/hygiene rules', () => {
+  it('registers all 23 secret rules and 8 config/hygiene rules', () => {
     const rules = getAllRules();
     assert.equal(rules.length, RULE_REGISTRY.length);
 
-    for (let i = 1; i <= 21; i++) {
+    for (let i = 1; i <= 23; i++) {
       const id = `AG-SEC-${String(i).padStart(3, '0')}`;
       const rule = getRuleById(id);
       assert.ok(rule, `Expected rule ${id} to be registered`);
@@ -43,6 +43,7 @@ describe('Rule registry', () => {
       'AG-HYG-003',
       'AG-HYG-004',
       'AG-HYG-005',
+      'AG-HYG-006',
     ]) {
       const rule = getRuleById(id);
       assert.ok(rule, `Expected rule ${id} to be registered`);
@@ -64,12 +65,17 @@ describe('Shannon entropy', () => {
   });
 });
 
-describe('All 21 secret rules (AG-SEC-001..021)', () => {
+describe('All 23 secret rules (AG-SEC-001..023)', () => {
   const cases: Array<{ ruleId: string; line: string; rawSecret: string; ctx?: DetectContext }> = [
     {
       ruleId: 'AG-SEC-001',
       line: `ANTHROPIC_API_KEY=${SYNTHETIC.anthropicKey()}`,
       rawSecret: SYNTHETIC.anthropicKey(),
+    },
+    {
+      ruleId: 'AG-SEC-001',
+      line: `CLAUDE_CODE_OAUTH_TOKEN=${SYNTHETIC.anthropicOAuthKey()}`,
+      rawSecret: SYNTHETIC.anthropicOAuthKey(),
     },
     {
       ruleId: 'AG-SEC-002',
@@ -201,6 +207,16 @@ describe('All 21 secret rules (AG-SEC-001..021)', () => {
       line: `SERVICE_API_KEY="${SYNTHETIC.genericSecret()}"`,
       rawSecret: SYNTHETIC.genericSecret(),
     },
+    {
+      ruleId: 'AG-SEC-022',
+      line: `OPENROUTER_API_KEY=${SYNTHETIC.openRouterKey()}`,
+      rawSecret: SYNTHETIC.openRouterKey(),
+    },
+    {
+      ruleId: 'AG-SEC-023',
+      line: `GROQ_API_KEY=${SYNTHETIC.groqKey()}`,
+      rawSecret: SYNTHETIC.groqKey(),
+    },
   ];
 
   for (const tc of cases) {
@@ -321,9 +337,19 @@ describe('False-positive suppression', () => {
     assert.equal(detectSecretsInLine(line2, 1, DEFAULT_CTX).length, 0);
   });
 
-  it('suppresses localhost dev default database URIs', () => {
+  it('suppresses localhost dev default database URIs but flags weak passwords on remote hosts', () => {
     const devUri = 'postgres://postgres:postgres@localhost:5432/mydb';
     assert.equal(detectSecretsInLine(`DATABASE_URL=${devUri}`, 1, DEFAULT_CTX).length, 0);
+
+    const localWeak = 'postgres://postgres:postgres@localhost/app';
+    assert.equal(detectSecretsInLine(`DATABASE_URL=${localWeak}`, 1, DEFAULT_CTX).length, 0);
+
+    const remoteWeak = ['postgres://admin', 'password@prod.rds.amazonaws.com/app'].join(':');
+    const found = detectSecretsInLine(`DATABASE_URL=${remoteWeak}`, 1, DEFAULT_CTX);
+    assert.ok(
+      found.some((d) => d.ruleId === 'AG-SEC-016'),
+      `Expected AG-SEC-016 for remote weak DB URI, got [${found.map((d) => d.ruleId).join(', ')}]`,
+    );
   });
 
   it('identifies obvious false positives via isLikelyFalsePositive', () => {
@@ -422,13 +448,39 @@ describe('Strict masking invariants', () => {
     assert.ok(snippet.includes(masked), 'maskLineSnippet should include masked token');
   });
 
-  it('computeFindingId is deterministic and returns 16 hex chars', () => {
-    const secret = SYNTHETIC.anthropicKey();
-    const id1 = computeFindingId('AG-SEC-001', '.claude/settings.local.json', 4, 14, secret);
-    const id2 = computeFindingId('AG-SEC-001', '.claude/settings.local.json', 4, 14, secret);
-    const id3 = computeFindingId('AG-SEC-001', '.claude/settings.local.json', 5, 14, secret);
+  it('tighter maskSecret caps (Bug #7): 0 chars for <=11, 2...2 for 12..23, 3...3 for >=24, bounded provider prefix', () => {
+    const short10 = 'a1B2c3D4e5';
+    assert.equal(short10.length, 10);
+    const maskedShort = maskSecret(short10);
+    assert.match(maskedShort, /^\*+$/, `Expected asterisks only for 10-char secret, got ${maskedShort}`);
+    assert.ok(!maskedShort.includes('a') && !maskedShort.includes('5'));
+
+    const pass16 = 'A9kP2mX7qL4vR8wZ';
+    assert.equal(pass16.length, 16);
+    const masked16 = maskSecret(pass16);
+    assert.equal(masked16, 'A9...wZ', '16-char generic secret must mask to 2...2 (4/16 = 25% shown)');
+
+    const gen24 = 'Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8';
+    assert.equal(gen24.length, 24);
+    assert.equal(maskSecret(gen24), 'Ab1...Op8');
+
+    const anthropic = SYNTHETIC.anthropicKey();
+    const maskedAnthropic = maskSecret(anthropic);
+    const [lead, tail] = maskedAnthropic.split('...');
+    assert.ok(lead && tail, `Expected lead...tail format, got ${maskedAnthropic}`);
+    assert.ok(lead.length <= 8, `Expected provider prefix <= 8 chars, got ${lead.length} (${lead})`);
+    assert.equal(tail.length, 3, `Expected 3 trailing chars, got ${tail.length} (${tail})`);
+    assert.ok(!maskedAnthropic.includes(anthropic));
+  });
+
+  it('computeFindingId is deterministic, secret-free, and returns 16 hex chars (Bug #6)', () => {
+    const id1 = computeFindingId('AG-SEC-001', '.claude/settings.local.json', 'permissions.allow[0]', 0);
+    const id2 = computeFindingId('AG-SEC-001', '.claude/settings.local.json', 'permissions.allow[0]', 0);
+    const id3 = computeFindingId('AG-SEC-001', '.claude/settings.local.json', 'permissions.allow[1]', 0);
+    const id4 = computeFindingId('AG-SEC-001', '.claude/settings.local.json', 'permissions.allow[0]', 1);
     assert.match(id1, /^[0-9a-f]{16}$/);
     assert.equal(id1, id2);
     assert.notEqual(id1, id3);
+    assert.notEqual(id1, id4);
   });
 });

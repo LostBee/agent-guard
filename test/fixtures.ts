@@ -108,6 +108,18 @@ export const SYNTHETIC = {
   anthropicKey(): string {
     return ['sk', 'ant', 'api03', `${alnumBody(32, 1)}_${alnumBody(12, 2)}`].join('-');
   },
+  // AG-SEC-001 Anthropic / Claude Code OAuth token
+  anthropicOAuthKey(): string {
+    return ['sk', 'ant', 'oat01', `${alnumBody(32, 33)}_${alnumBody(12, 34)}`].join('-');
+  },
+  // AG-SEC-022 OpenRouter API key
+  openRouterKey(): string {
+    return ['sk', 'or', 'v1', hexBody(64, 6)].join('-');
+  },
+  // AG-SEC-023 Groq API key
+  groqKey(): string {
+    return ['gsk', alnumBody(48, 35)].join('_');
+  },
   // AG-SEC-002 OpenAI project key
   openaiKey(): string {
     return ['sk', 'proj', `${alnumBody(36, 3)}_${alnumBody(10, 4)}`].join('-');

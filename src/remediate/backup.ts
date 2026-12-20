@@ -1,9 +1,17 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { toPosixRelative } from '../scanners/index.js';
+import { resolveGitDir, resolveGitRoot, toPosixRelative } from '../scanners/index.js';
 
 export type LineEnding = '\r\n' | '\n';
+
+export interface CreateBackupOptions {
+  rootPath?: string;
+  repoRoot?: string | null;
+  gitDir?: string | null;
+  backupDir?: string;
+  homeDir?: string;
+}
 
 /**
  * Detect the dominant line ending of a text string, defaulting to '\n'.
@@ -28,29 +36,166 @@ export function stripUtf8Bom(content: string): string {
 }
 
 /**
- * Create a safe backup copy of an existing file without ever overwriting an
- * existing `.bak` file. Uses `<file>.bak`, or `<file>.bak.<epochMs>` (with a
- * numeric suffix if needed) when `.bak` already exists.
+ * Detect JSON indentation (`'\t'`, `'    '`, or `'  '`) from the first indented
+ * non-empty, non-comment line, defaulting to `'  '`.
+ */
+export function detectJsonIndent(content: string): string {
+  const clean = stripUtf8Bom(content);
+  const lines = clean.split(/\r?\n/);
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    if (
+      trimmed.startsWith('//') ||
+      trimmed.startsWith('/*') ||
+      trimmed.startsWith('*') ||
+      trimmed.startsWith('*/')
+    ) {
+      continue;
+    }
+    if (line.startsWith('\t')) {
+      return '\t';
+    }
+    const match = /^( +)\S/.exec(line);
+    if (match && match[1]) {
+      const spaces = match[1].length;
+      if (spaces >= 4) {
+        return '    ';
+      }
+      if (spaces >= 2) {
+        return '  ';
+      }
+    }
+  }
+
+  return '  ';
+}
+
+function isInsideDir(parentDir: string, targetPath: string): boolean {
+  const resolvedParent = path.resolve(parentDir);
+  const resolvedTarget = path.resolve(targetPath);
+  const rel = path.relative(resolvedParent, resolvedTarget);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function sanitizeBackupName(rawName: string): string {
+  const normalized = rawName
+    .replace(/\\/g, '/')
+    .replace(/^\.\/+/, '')
+    .replace(/^\/+/, '')
+    .replace(/\//g, '__')
+    .replace(/[^A-Za-z0-9._-]/g, '_')
+    .replace(/^_+/, '');
+
+  return normalized.length > 0 ? normalized : 'backup';
+}
+
+function resolveBackupDestination(
+  resolvedFile: string,
+  options?: CreateBackupOptions,
+): { destDir: string; stem: string } {
+  const home = path.resolve(options?.homeDir ?? os.homedir());
+
+  if (options?.backupDir) {
+    const destDir = path.resolve(options.backupDir);
+    const baseRoot = options.repoRoot ?? options.rootPath;
+    let rawName: string;
+    if (baseRoot && isInsideDir(baseRoot, resolvedFile)) {
+      rawName = toPosixRelative(baseRoot, resolvedFile);
+    } else if (options.gitDir && isInsideDir(options.gitDir, resolvedFile)) {
+      rawName = toPosixRelative(options.gitDir, resolvedFile);
+    } else if (isInsideDir(home, resolvedFile)) {
+      rawName = toPosixRelative(home, resolvedFile);
+    } else {
+      rawName = path.basename(resolvedFile);
+    }
+    return { destDir, stem: sanitizeBackupName(rawName) };
+  }
+
+  const probeDir = options?.rootPath ? path.resolve(options.rootPath) : path.dirname(resolvedFile);
+  const gitDir =
+    options?.gitDir !== undefined ? options.gitDir : resolveGitDir(probeDir);
+  const repoRoot =
+    options?.repoRoot !== undefined ? options.repoRoot : resolveGitRoot(probeDir);
+
+  if (gitDir) {
+    const resolvedGitDir = path.resolve(gitDir);
+    if (repoRoot && isInsideDir(repoRoot, resolvedFile)) {
+      const relPosix = toPosixRelative(repoRoot, resolvedFile);
+      return {
+        destDir: path.join(resolvedGitDir, 'agent-guard-backups'),
+        stem: sanitizeBackupName(relPosix),
+      };
+    }
+    if (isInsideDir(resolvedGitDir, resolvedFile)) {
+      const relPosix = toPosixRelative(resolvedGitDir, resolvedFile);
+      return {
+        destDir: path.join(resolvedGitDir, 'agent-guard-backups'),
+        stem: sanitizeBackupName(relPosix),
+      };
+    }
+  }
+
+  let fallbackName: string;
+  if (options?.rootPath && isInsideDir(options.rootPath, resolvedFile)) {
+    fallbackName = toPosixRelative(options.rootPath, resolvedFile);
+  } else if (isInsideDir(home, resolvedFile)) {
+    fallbackName = toPosixRelative(home, resolvedFile);
+  } else {
+    fallbackName = path.basename(resolvedFile);
+  }
+
+  return {
+    destDir: path.join(home, '.agent-guard', 'backups'),
+    stem: sanitizeBackupName(fallbackName),
+  };
+}
+
+/**
+ * Create a safe backup copy of an existing file OUTSIDE the git working tree
+ * (in `options.backupDir`, `<gitDir>/agent-guard-backups/`, or
+ * `<homeDir>/.agent-guard/backups/`) with restrictive permissions (0o700 dir,
+ * 0o600 file), without ever overwriting an existing backup file.
  *
  * Returns the created backup path, or `undefined` if `filePath` does not exist.
  */
-export function createBackup(filePath: string): string | undefined {
+export function createBackup(
+  filePath: string,
+  options?: CreateBackupOptions,
+): string | undefined {
   if (!fs.existsSync(filePath)) {
     return undefined;
   }
 
-  const baseBackup = `${filePath}.bak`;
-  const candidates: string[] = [baseBackup];
-  const now = Date.now();
-  candidates.push(`${baseBackup}.${now}`);
+  const resolvedFile = path.resolve(filePath);
+  const { destDir, stem } = resolveBackupDestination(resolvedFile, options);
+
+  fs.mkdirSync(destDir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(destDir, 0o700);
+  } catch {
+    // Ignore chmod EPERM on Windows or restricted filesystems.
+  }
+
+  const payload = fs.readFileSync(resolvedFile);
+  const epochMs = Date.now();
+  const candidates: string[] = [path.join(destDir, `${stem}.${epochMs}.bak`)];
 
   for (let i = 1; i <= 100; i += 1) {
-    candidates.push(`${baseBackup}.${now}.${i}`);
+    candidates.push(path.join(destDir, `${stem}.${epochMs}.${i}.bak`));
   }
 
   for (const candidate of candidates) {
     try {
-      fs.copyFileSync(filePath, candidate, fs.constants.COPYFILE_EXCL);
+      fs.writeFileSync(candidate, payload, { flag: 'wx', mode: 0o600 });
+      try {
+        fs.chmodSync(candidate, 0o600);
+      } catch {
+        // Ignore chmod EPERM on Windows or restricted filesystems.
+      }
       return candidate;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
@@ -61,8 +206,16 @@ export function createBackup(filePath: string): string | undefined {
     }
   }
 
-  const fallback = `${baseBackup}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
-  fs.copyFileSync(filePath, fallback, fs.constants.COPYFILE_EXCL);
+  const fallback = path.join(
+    destDir,
+    `${stem}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.bak`,
+  );
+  fs.writeFileSync(fallback, payload, { flag: 'wx', mode: 0o600 });
+  try {
+    fs.chmodSync(fallback, 0o600);
+  } catch {
+    // Ignore chmod EPERM on Windows or restricted filesystems.
+  }
   return fallback;
 }
 

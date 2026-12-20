@@ -1,6 +1,6 @@
 # agent-guard
 
-Offline CLI, Git pre-commit hook, and GitHub Action that detects and surgically remediates plaintext secrets leaked in AI coding agent configs (`.claude/`, `.cursor/`, `.codex/`, `.windsurf/`, `mcp.json`, `.env*`, git history, and shell history).
+Offline CLI, Git pre-commit hook, and GitHub Action that detects and automatically remediates plaintext secrets leaked in AI coding agent configs (`.claude/`, `.cursor/`, `.codex/`, `.windsurf/`, `mcp.json`, Claude Desktop, `.env*`, git history, and shell history). Remediation rewrites JSON with indentation and line endings preserved, saves out-of-tree backups before editing, and emits a `COMMENTS_STRIPPED` warning if JSONC comments are removed.
 
 **0 runtime dependencies · 100% offline · 0 telemetry · Node >=20 (Windows / macOS / Linux)**
 
@@ -25,7 +25,7 @@ node dist/bin.js scan /path/to/your-repo
 
 ## Demo Output
 
-Verbatim output captured against a disposable repository containing a raw Anthropic key in `.claude/settings.local.json` (`permissions.allow`), a hardcoded GitHub token in `.mcp.json`, an unignored `.claude/settings.local.json`, and a `.env` file without Claude deny rules:
+Verbatim output captured against a disposable repository containing a synthetic Anthropic key in `.claude/settings.local.json` (`permissions.allow`), a synthetic GitHub token in `.mcp.json`, an unignored `.claude/settings.local.json`, and a `.env` file without Claude deny rules:
 
 ### `agent-guard scan . --no-color`
 
@@ -33,20 +33,20 @@ Verbatim output captured against a disposable repository containing a raw Anthro
 agent-guard v0.1.0 — offline AI agent secret & config audit
 
 .claude/settings.local.json
-  CRITICAL  L4:34   AG-CFG-001  Anthropic API Key hardcoded in Claude permissions.allow[0] (sk-ant-a...9kQz).
-            Match:  sk-ant-a...9kQz
-            Line:   "Bash(curl -H \"x-api-key: sk-ant-a...9kQz\" https://api.anthropic.com/v1/messages)"
-            Fix:    Parameterize with $ANTHROPIC_API_KEY or remove from permissions.allow (auto-fixable via `agent-guard fix`).
+  CRITICAL  L4:34   AG-CFG-001  Anthropic API / Claude Code OAuth Key hardcoded in Claude permissions.allow[0] (sk-ant-a...kQz).
+            Match:  sk-ant-a...kQz
+            Line:   "Bash(curl -H \"x-api-key: sk-ant-a...kQz\" https://api.anthropic.com/v1/messages)"
+            Fix:    Remove from permissions.allow or parameterize with $ANTHROPIC_API_KEY (auto-fixable via `agent-guard fix`).
   HIGH      L1:1    AG-HYG-002  .claude/settings.local.json exists in a Git repository and is not ignored by .gitignore.
             Match:  .claude/settings.local.json
             Line:   .claude/settings.local.json is not ignored by .gitignore
             Fix:    Add `.claude/settings.local.json` to `.gitignore` (auto-fixable via `agent-guard fix` or `agent-guard harden`).
 
 .mcp.json
-  CRITICAL  L10:26  AG-CFG-002  Hardcoded secret in mcpServers.github.env.GITHUB_TOKEN (ghp_...xY8z).
-            Match:  ghp_...xY8z
-            Line:   "GITHUB_TOKEN": "ghp_...xY8z"
-            Fix:    Replace literal value with ${env:GITHUB_TOKEN} (auto-fixable via `agent-guard fix`).
+  CRITICAL  L10:26  AG-CFG-002  Hardcoded secret in mcpServers.github.env.GITHUB_TOKEN (ghp_...Y8z).
+            Match:  ghp_...Y8z
+            Line:   "GITHUB_TOKEN": "ghp_...Y8z"
+            Fix:    Replace literal value with ${GITHUB_TOKEN} (auto-fixable via `agent-guard fix`).
 
 .claude/settings.json
   MEDIUM    L1:1    AG-HYG-004  A local .env file exists alongside .claude/, but .claude/settings.json lacks permissions.deny rules blocking .env reads.
@@ -54,7 +54,7 @@ agent-guard v0.1.0 — offline AI agent secret & config audit
             Line:   .claude/settings.json lacks permissions.deny rules for .env
             Fix:    Run `agent-guard harden` to add `.env` deny rules to `.claude/settings.json`.
 
-Found 4 issues (2 critical, 1 high, 1 medium, 0 low) across 3 files in 106ms.
+Found 4 issues (2 critical, 1 high, 1 medium, 0 low) across 3 files in 91ms.
 Tip: 3 issues are auto-fixable. Run 'agent-guard fix --dry-run' to preview or 'agent-guard harden' to add deny rules.
 ```
 
@@ -63,17 +63,19 @@ Tip: 3 issues are auto-fixable. Run 'agent-guard fix --dry-run' to preview or 'a
 ```text
 agent-guard v0.1.0 — fix (dry-run)
 
-[PLANNED] .claude/settings.local.json AG-CFG-001 — Parameterize inline secret in permissions.allow[0] using $ANTHROPIC_API_KEY
-  Before: Bash(curl -H "x-api-key: sk-ant-a...9kQz" https://api.anthropic.com/v1/messages)
-  After:  Bash(curl -H "x-api-key: ${ANTHROPIC_API_KEY}" https://api.anthropic.com/v1/messages)
-[PLANNED] .mcp.json AG-CFG-002 — Parameterize hardcoded secret in mcpServers.github.env.GITHUB_TOKEN
-  Before: "GITHUB_TOKEN": "ghp_...xY8z"
-  After:  "GITHUB_TOKEN": "${env:GITHUB_TOKEN}"
-[PLANNED] .gitignore AG-HYG-002 — Add missing ignore entries to .gitignore: .claude/settings.local.json, .env.*, !.env.example
-  Before: (missing: .claude/settings.local.json, .env.*, !.env.example)
+[PLANNED] .claude/settings.local.json AG-CFG-001 (allowlist-remove) — Remove permissions.allow[0] containing hardcoded secret
+  Before: Bash(curl -H "x-api-key: sk-ant-a...kQz" https://api.anthropic.com/v1/messages)
+  After:  (removed)
+[PLANNED] .mcp.json AG-CFG-002 (mcp-env) — Parameterize hardcoded secret in mcpServers.github.env.GITHUB_TOKEN using ${GITHUB_TOKEN}
+  Before: "GITHUB_TOKEN": "ghp_...Y8z"
+  After:  "GITHUB_TOKEN": "${GITHUB_TOKEN}"
+[PLANNED] .gitignore AG-HYG-002 (gitignore) — Add missing ignore entries to .gitignore: .claude/settings.local.json, .env.*, !.env.example, !.env.sample, !.env.template
+  Before: (missing: .claude/settings.local.json, .env.*, !.env.example, !.env.sample, !.env.template)
   After:  .claude/settings.local.json
 .env.*
 !.env.example
+!.env.sample
+!.env.template
 
 Dry-run: 3 fixes planned (0 files modified).
 1 additional finding requires manual remediation.
@@ -87,8 +89,8 @@ Tools: claude
 
 [UPDATE] .gitignore — Add 5 missing secret protection rule(s) to .gitignore
          +5 entries: .claude/settings.local.json, .env.*, !.env.example, !.env.sample, !.env.template
-[CREATE] .claude/settings.json — Create .claude/settings.json with 26 .env deny rules
-         +26 entries: Read(.env), Read(.env.local), Read(.env.development), Read(.env.development.*), Read(.env.production) (+21 more)
+[CREATE] .claude/settings.json — Create .claude/settings.json with 32 .env deny rules
+         +32 entries: Read(.env), Read(.env.local), Read(.env.development), Read(.env.development.*), Read(.env.production) (+27 more)
 
 Dry-run: 2 files would be created or updated.
 ```
@@ -98,7 +100,7 @@ Dry-run: 2 files would be created or updated.
 AI coding agents introduce credential leak surfaces that standard git-only secret scanners miss:
 
 1. **Approval allowlist persistence (`anthropics/claude-code#13106`):** Clicking "Yes, and don't ask again" on a command that contains an inline key (`curl -H "x-api-key: ..."`, `ANTHROPIC_API_KEY=... npm test`) writes the raw command string into `.claude/settings.local.json` under `permissions.allow`.
-2. **Hardcoded MCP configs:** `mcp.json`, `.mcp.json`, `.cursor/mcp.json`, and `.windsurf/mcp.json` routinely store literal tokens inside `mcpServers.*.env` or CLI `args` instead of `${env:VAR}` references.
+2. **Hardcoded MCP configs:** `.mcp.json`, `.claude/mcp.json`, `~/.claude.json`, `.cursor/mcp.json`, `.windsurf/mcp.json`, `.vscode/mcp.json`, and `claude_desktop_config.json` routinely store literal tokens inside `mcpServers.*.env`, `args`, `headers`, or `url` instead of environment variable references (`${VAR}` or `${env:VAR}`).
 3. **`.gitignore` does not stop local agent reads:** Putting `.env` in `.gitignore` keeps it out of commits, not out of the context window. Without explicit deny/ignore rules in `.claude/settings.json`, `.cursorignore`, or `.codeiumignore`, agents can still read `.env` files directly off disk.
 4. **Shell history credential leaks:** One-off CLI flags (`--token`, `--api-key`, `Authorization: Bearer ...`) persist in Bash, Zsh, Fish, and Windows PowerShell `PSReadLine` history files outside any repository.
 
@@ -110,14 +112,14 @@ AI coding agents introduce credential leak surfaces that standard git-only secre
 | :--- | :--- | :--- | :--- |
 | Primary focus | AI coding agent configs, MCP, `.env` hygiene, shell history | Full-repo & git history secret scanning | Excluding files from git tracking |
 | Parses `.claude/settings*.json` allowlists (`#13106`) | Yes (`AG-CFG-001`) | Text/regex only | No |
-| Parses `mcp.json` `env` and `args` (with JSONC support) | Yes (`AG-CFG-002`) | Text/regex only | No |
+| Parses MCP `env`, `args`, `headers`, `url` (with JSONC support) | Yes (`AG-CFG-002`) | Text/regex only | No |
 | Detects missing agent `.env` deny rules | Yes (`AG-HYG-004`) | No | No |
-| Surgical auto-fix (`${env:VAR}`, `.bak` backups) | Yes (`fix`) | No | No |
-| Proactive agent hardening (`.claude`, `.cursor`, `.windsurf`, `.codex`) | Yes (`harden`) | No | No |
+| Automated remediation (out-of-tree backups, tool-aware `${VAR}` / `${env:VAR}`) | Yes (`fix`) | No | No |
+| Proactive agent guardrails (`.claude`, `.cursor`, `.windsurf`, `.codex`) | Yes (`harden`) | No | No |
 | Shell history scanning (Bash/Zsh/Fish/PowerShell) | Yes (`--shell-history`) | No | No |
-| Broad enterprise rule catalog & live verification | 21 secret + 7 hygiene rules, offline only | Hundreds of rules; TruffleHog supports live verification | N/A |
+| Broad enterprise rule catalog & live verification | 23 secret + 8 config/hygiene rules, offline only | Hundreds of rules; TruffleHog supports live verification | N/A |
 
-Use `agent-guard` for AI-agent config auditing, local remediation, and deny-rule hardening. Pair it with Gitleaks or TruffleHog in CI if you need full-repository historical scanning across arbitrary source files and hundreds of SaaS token formats.
+Use `agent-guard` for AI-agent config auditing, local remediation, and deny-rule guardrails. Pair it with Gitleaks or TruffleHog in CI if you need full-repository historical scanning across arbitrary source files and hundreds of SaaS token formats.
 
 ## Commands & Flags
 
@@ -131,52 +133,63 @@ agent-guard --help | --version
 
 ### `scan`
 
-Audit AI agent configs, `.env` files, git history, and shell history for leaked secrets.
+By default, `scan` targets AI agent configs and `.env` files for fast, low-noise audits. Pass `--all-files` to scan every non-binary repository file, or `--staged` to scan all staged files in pre-commit.
 
 | Flag | Description |
 | :--- | :--- |
-| `-g, --global` | Also scan global user configs (`~/.claude`, `~/.cursor`, `~/.codex`, `~/.windsurf`) |
-| `--staged` | Scan only git staged files from the index (used by pre-commit hooks) |
+| `-g, --global` | Also scan global user configs (`~/.claude`, `~/.claude.json`, `~/.cursor`, `~/.codex`, `~/.windsurf`, Claude Desktop) |
+| `--staged` | Scan all git staged files from the index (used by pre-commit hooks) |
+| `--all-files` | Scan all non-binary repository files instead of only AI agent configs & `.env` files |
 | `--shell-history` | Also scan Bash, Zsh, Fish, and PowerShell `PSReadLine` history (reads last 1 MiB tail for large files) |
 | `--git-history` | Also scan recent git commits touching AI config and `.env` files |
 | `--max-commits <n>` | Max commits for `--git-history` (default: `50`) |
 | `--json` | Output structured JSON (`ScanResult`). Mutually exclusive with `--sarif` |
 | `--sarif` | Output SARIF 2.1.0 JSON for GitHub Code Scanning. Mutually exclusive with `--json` |
 | `--fail-on <severity>` | Exit `1` if any finding is `>= severity`: `critical\|high\|medium\|low` (default: `low`) |
-| `-q, --quiet` | Omit banner and tips |
-| `--no-color` | Disable ANSI colors (also honors `NO_COLOR`) |
+| `-q, --quiet` | Omit banner and tips (critical `GIT_ERROR` warnings are still shown) |
+| `--no-color` | Disable ANSI colors (also honors `NO_COLOR=1`) |
 
 ### `fix`
 
-Surgically parameterize inline secrets in `.claude/settings*.json` (`permissions.allow`) and MCP configs (`mcpServers.*.env` / `args`), remove unparameterizable entries (such as PEM private keys), and add missing `.gitignore` entries.
+Automatically remediates leaked secrets in `.claude/settings*.json` (`permissions.allow`) and supported MCP configs (`env`, `args`, `headers`, `url`), and adds missing `.gitignore` entries. JSON is rewritten with indentation and line endings preserved; if a file contains JSONC comments, they are removed and a `COMMENTS_STRIPPED` warning is emitted.
+
+- **Claude `permissions.allow[]`:** By default, `fix` **removes** leaked allowlist entries instead of parameterizing them, so a one-off secret approval is not widened into a standing `$ENV_VAR` pre-approval rule. Pass `--parameterize-allowlist` to opt into `$ENV_VAR` rewriting for single-line parameterizable entries (PEM private keys and multiline entries are always removed).
+- **Tool-aware MCP syntax:** Uses `${VAR}` for Claude Code configs (`.mcp.json`, `.claude/mcp.json`, `~/.claude.json`) and `${env:VAR}` for Cursor, VS Code, Windsurf, and generic `mcp.json` files.
+- **Claude Desktop (`claude_desktop_config.json`):** Scanned for leaks, but **manual-only (not auto-fixed)** because Claude Desktop does not expand environment variable placeholders.
+- **Concurrent-write caution (`~/.claude.json`):** Close running Claude Code sessions before running `fix --global` so edits to `~/.claude.json` are not overwritten by a concurrent write.
+- **Out-of-tree backups:** Before modifying a file, `fix` saves a backup outside the git working tree—in `.git/agent-guard-backups/` inside git repos (so `git status` stays clean and backups cannot be accidentally committed), or in `~/.agent-guard/backups/` (`0o700` directory / `0o600` file permissions on POSIX) for non-git or global configs.
 
 | Flag | Description |
 | :--- | :--- |
 | `--dry-run` | Preview planned changes without modifying files |
 | `-y, --yes` | Apply fixes without interactive confirmation |
-| `--no-backup` | Skip creating `.bak` backup files before editing |
-| `-g, --global` | Also remediate global user configs |
+| `--no-backup` | Skip saving out-of-tree backups before editing |
+| `--parameterize-allowlist` | Parameterize leaked Claude `permissions.allow[]` entries with `$ENV_VAR` instead of removing them |
+| `-g, --global` | Also remediate global user configs (except manual-only `claude_desktop_config.json`) |
 | `--json` | Output structured JSON (`FixResult`) |
 | `--no-color` | Disable ANSI colors |
 
 ### `harden`
 
-Idempotently add `.env` deny rules to `.claude/settings.json`, ignore rules to `.cursorignore` / `.codeiumignore`, and protection entries to `.gitignore` (keeping `.env.example`, `.env.sample`, and `.env.template` readable). Running `harden` a second time reports `noop` for already-hardened files.
+Idempotently adds `.env` deny rules to `.claude/settings.json`, ignore rules to `.cursorignore` / `.codeiumignore`, and protection entries to `.gitignore` (keeping `.env.example`, `.env.sample`, and `.env.template` readable; adds `.codex/.env` and `.codex/auth.json` when `codex` is enabled). Running `harden` a second time reports `noop` for already-hardened files.
+
+> **Guardrails, not a sandbox:** Deny rules in `.claude/settings.json` are speed bumps against accidental reads, **not** a security boundary. `Bash(...)` deny patterns can be bypassed via alternative commands or prompt injection. For untrusted repositories or autonomous workflows, use OS-level or container sandboxing and avoid placing real credentials in the workspace.
 
 | Flag | Description |
 | :--- | :--- |
 | `--dry-run` | Preview planned edits without modifying files |
 | `--tools <list>` | Comma-separated tools: `claude,cursor,windsurf,codex` (auto-detected if omitted) |
+| `--strict` | Also deny broad shell env inspection (`Bash(env)`, `Bash(printenv*)`, `Bash(export -p*)`) |
 | `--json` | Output structured JSON (`HardenResult`) |
 | `--no-color` | Disable ANSI colors |
 
 ### `hook <install|uninstall|status>`
 
-Manage a git `pre-commit` hook that runs `agent-guard scan --staged`. Resolves hooks via `git rev-parse --git-path hooks` so submodules, `core.hooksPath`, and git worktrees work properly. Chains cleanly onto existing POSIX shell hooks and refuses to clobber unknown hooks without `--force`.
+Manages a git `pre-commit` hook that runs `agent-guard scan --staged`. Resolves hooks via `git rev-parse --git-path hooks` so submodules, `core.hooksPath`, and git worktrees work properly. Chains cleanly onto existing POSIX shell hooks and refuses to clobber unknown hooks without `--force`.
 
 | Flag | Description |
 | :--- | :--- |
-| `--force` | Overwrite an unknown existing `pre-commit` hook (creates `pre-commit.bak`) |
+| `--force` | Overwrite an unknown existing `pre-commit` hook (creates a backup in `.git/agent-guard-backups/`) |
 | `--json` | Output structured JSON (`HookResult`) |
 | `--no-color` | Disable ANSI colors |
 
@@ -184,28 +197,40 @@ Manage a git `pre-commit` hook that runs `agent-guard scan --staged`. Resolves h
 
 ### Scan Targets
 
-- **Local repository:** `.claude/` (`settings.local.json`, `settings.json`, `mcp.json`, `*.json`), `CLAUDE.md`, `CLAUDE.local.md`, `.cursor/` (`mcp.json`, `*.json`, `rules/**`), `.cursorrules`, `.codex/` (`config.toml`, `*.json`, `*.env*`), `AGENTS.md`, `.windsurf/` (`mcp.json`, `rules/**`, `*.json`), `.windsurfrules`, `.mcp.json`, `mcp.json`, `.vscode/mcp.json`, `.github/copilot-instructions.md`, and `.env` / `.env.*` (root and depth `<= 2`).
+- **Local repository (default):** `.claude/` (`settings.local.json`, `settings.json`, `mcp.json`, `*.json`, and `hooks/**`, `commands/**`, `agents/**`), `CLAUDE.md`, `CLAUDE.local.md`, `.cursor/` (`mcp.json`, `*.json`, `rules/**`), `.cursorrules`, `.codex/` (`config.toml`, `*.json`, `*.env*`), `AGENTS.md`, `.windsurf/` (`mcp.json`, `rules/**`, `*.json`), `.windsurfrules`, `.mcp.json`, `mcp.json`, `.vscode/mcp.json`, `.github/copilot-instructions.md`, and `.env` / `.env.*` (root and depth `<= 2`).
   - Properly gitignored `.env` files are not flagged line-by-line as secret leaks; instead, `AG-HYG-004` warns if `.claude/` or `.cursor/` lacks `.env` deny/ignore protection.
   - Git-tracked `.env` files trigger `AG-HYG-003` (`critical`) and are scanned line by line.
   - `.env.example` / `.env.sample` / `.env.template` are scanned for real-looking values (`AG-HYG-005`).
-- **Global (`--global`):** `~/.claude/settings.json`, `~/.claude/settings.local.json`, `~/.claude.json`, `~/.cursor/mcp.json`, `~/.cursor/settings.json`, `~/.codex/config.toml`, `~/.codex/auth.json`, `~/.codeium/windsurf/mcp_config.json`, `~/.windsurf/mcp.json`.
-- **Staged (`--staged`):** Reads directly from the git index (`git show :<path>`) so unstaged working-tree changes do not interfere with pre-commit checks.
+- **Full repository (`--all-files`):** Scans all non-binary files in the repository in addition to AI-config and `.env` checks.
+- **Global (`--global`):** `~/.claude/settings.json`, `~/.claude/settings.local.json`, `~/.claude.json` (including `projects.*.mcpServers`), `~/.cursor/mcp.json`, `~/.cursor/settings.json`, `~/.codex/config.toml`, `~/.codex/auth.json` (checked for permissive POSIX modes via `AG-HYG-006`), `~/.codeium/windsurf/mcp_config.json`, `~/.windsurf/mcp.json`, and Claude Desktop `claude_desktop_config.json` on Windows (`%APPDATA%\Claude\`), macOS (`~/Library/Application Support/Claude/`), and Linux (`$XDG_CONFIG_HOME/Claude/` or `~/.config/Claude/`).
+- **Staged (`--staged`):** Scans all staged files directly from the git index (`git show :<path>`) so unstaged working-tree changes do not interfere with pre-commit checks.
 - **Git history (`--git-history`):** Scans added lines in recent commits touching AI config and `.env` files (up to `--max-commits`, default `50`).
 - **Shell history (`--shell-history`):** Bash (`$HISTFILE` or `~/.bash_history`), Zsh (`~/.zsh_history`), Fish (`$XDG_DATA_HOME/fish/fish_history` or `~/.local/share/fish/fish_history`), and PowerShell `PSReadLine` (`ConsoleHost_history.txt` on Windows/macOS/Linux).
 
-### Rule Coverage (21 Secret Rules + 7 Config/Hygiene Rules)
+### Rule Coverage (23 Secret Rules + 8 Config/Hygiene Rules)
 
-- **Secret rules (`AG-SEC-001` to `AG-SEC-021`):** Anthropic, OpenAI, AWS Access Key ID, AWS Secret Access Key, Google/GCP API Key, GitHub token (`ghp_`/`github_pat_`), GitLab token, Stripe live/restricted key, Slack token/webhook, npm token, PyPI token, HuggingFace token, Supabase secret key, Discord token/webhook, Twilio key/auth token, database URIs with credentials, PEM private keys, JWTs (with header validation), `Authorization` Bearer/Basic/Token headers, inline CLI credential flags (`--token`, `--api-key`, `--password`, etc.), and generic high-entropy secret assignments.
+- **Secret rules (`AG-SEC-001` to `AG-SEC-023`):** Anthropic API & Claude Code OAuth (`sk-ant-api03-`, `sk-ant-admin01-`, `sk-ant-oat01-`), OpenAI, AWS Access Key ID, AWS Secret Access Key, Google/GCP API Key, GitHub token (`ghp_`/`github_pat_`), GitLab token, Stripe live/restricted key, Slack token/webhook, npm token, PyPI token, HuggingFace token, Supabase secret key, Discord token/webhook, Twilio key/auth token, database URIs with credentials (including remote DB weak passwords), PEM private keys, JWTs (with header validation), `Authorization` Bearer/Basic/Token headers, inline CLI credential flags (`--token`, `--api-key`, `--password`, etc.), generic high-entropy secret assignments, OpenRouter (`sk-or-v1-`, `AG-SEC-022`), and Groq (`gsk_`, `AG-SEC-023`).
 - **AI-config & hygiene rules:**
   - `AG-CFG-001`: Inline secret in `.claude/settings*.json` `permissions.allow[]`
-  - `AG-CFG-002`: Hardcoded secret in `mcpServers.*.env` or `mcpServers.*.args`
+  - `AG-CFG-002`: Hardcoded secret in MCP `env`, `args`, `headers`, or `url` (including `~/.claude.json` `projects.*.mcpServers` and `claude_desktop_config.json`)
   - `AG-HYG-001`: `.claude/settings.local.json` tracked in git
   - `AG-HYG-002`: `.claude/settings.local.json` exists in a git repo and is not gitignored
   - `AG-HYG-003`: Non-example `.env` file tracked in git
   - `AG-HYG-004`: `.env` exists alongside `.claude/` or `.cursor/` without deny/ignore protection
   - `AG-HYG-005`: Real-looking secret inside `.env.example` / `.env.sample` / `.env.template`
+  - `AG-HYG-006`: `~/.codex/auth.json` has overly permissive POSIX file permissions (group/other readable)
 
 ## False-Positive Controls
+
+- **Config file (`.agent-guard.json`):** Create an optional repo-root `.agent-guard.json` (JSONC supported) to suppress false positives—especially in strict JSON files that cannot hold comments—using `ignoreIds`, `ignorePaths`, and `ignoreRules`:
+
+  ```json
+  {
+    "ignoreIds": ["0123456789abcdef"],
+    "ignorePaths": ["docs/examples/**"],
+    "ignoreRules": ["AG-HYG-004"]
+  }
+  ```
 
 - **Inline ignore comment:** Add `agent-guard:ignore` (or `agent-guard-ignore`) anywhere on a line to suppress all detections on that line.
 - **Env var & template references:** Values starting with `$`, `${`, `{{`, `process.env.`, `os.environ`, `import.meta.env`, `Deno.env`, `%...%`, or wrapped in `<...>` are ignored.
@@ -216,6 +241,8 @@ Manage a git `pre-commit` hook that runs `agent-guard scan --staged`. Resolves h
 ## GitHub Action & SARIF Code Scanning
 
 Uses the composite action defined in [`action.yml`](action.yml). Available inputs: `path` (default `.`), `fail-on` (default `high`), `sarif-file` (default `''`), and `git-history` (default `'false'`).
+
+Pin security actions to an immutable release tag (`@v0.1.0`) or a full commit SHA rather than a moving branch like `@main`, so upstream branch changes cannot silently alter what executes in CI with access to your repository.
 
 ```yaml
 name: agent-guard
@@ -239,7 +266,8 @@ jobs:
       - name: Run agent-guard
         id: guard
         continue-on-error: true
-        uses: LostBee/agent-guard@main
+        # Prefer pinning to a full commit SHA in high-security repos
+        uses: LostBee/agent-guard@v0.1.0
         with:
           path: '.'
           fail-on: 'high'
@@ -269,8 +297,15 @@ jobs:
 
 - **Zero runtime dependencies:** `"dependencies": {}` in `package.json`. Nothing is fetched at runtime.
 - **Zero network calls, zero telemetry:** No `fetch`, `http`, `https`, `net`, `tls`, `dns`, or `dgram` imports in `src/`.
-- **Strict secret masking:** Raw secret values are never printed, logged, or serialized to `stdout`, `stderr`, `--json`, or `--sarif`. Only masked matches (`sk-ant-a...9kQz`, `ghp_...xY8z`, `scheme://user:****@host`, or redacted PEM headers) leave the detector.
-- **Safe backups before edits:** `fix` creates `<file>.bak` (or `<file>.bak.<timestamp>` if `.bak` already exists) before modifying files unless `--no-backup` is passed. Line endings (`CRLF`/`LF`) are preserved.
+- **Bounded secret masking:** Raw secret values are not printed, logged, or serialized to `stdout`, `stderr`, `--json`, or `--sarif`. `maskSecret` in `src/detectors/mask.ts` applies:
+  - `<= 11` chars: fully masked (`4`–`8` `*`, `0` chars revealed)
+  - `12`–`23` non-prefixed chars: first `2` + `...` + last `2`
+  - `>= 24` non-prefixed chars: first `3` + `...` + last `3`
+  - Known public provider prefixes: capped at `min(prefix.length, 8)` leading chars + `...` + last `3` chars, only when `>= 12` secret body chars remain hidden
+  - PEM private keys preserve the header line + `[REDACTED]`; database URIs mask the password (`scheme://user:****@host`)
+  - Discloses at most 25% of the secret body for non-prefixed secrets `>= 16` chars (short secrets `<= 11` chars reveal nothing).
+- **Secret-free, line-independent fingerprints:** `computeFindingId` hashes `ruleId`, `displayPath`, a structural anchor, and `occurrenceIndex` (16-char lowercase hex SHA-256 prefix). It never hashes raw secrets or line numbers, so SARIF/JSON fingerprints cannot be wordlist-cracked and stay stable across line shifts.
+- **Out-of-tree backups before edits:** `fix` (and `hook install --force`) writes backups outside the working tree in `.git/agent-guard-backups/` (for git repos) or `~/.agent-guard/backups/` (for non-git/global configs) with `0o700` dir / `0o600` file permissions on POSIX, unless `--no-backup` is passed. Line endings (`CRLF`/`LF`) and indentation are preserved; JSONC comments are stripped with a `COMMENTS_STRIPPED` warning.
 - **Non-TTY refusal for `fix`:** When run in CI, pipes, or scripts without `--yes` or `--dry-run`, `fix` refuses to mutate files, prints the planned preview, and exits `2`.
 - **Safe git invocation:** All git calls use `execFileSync('git', args)` with no shell interpolation.
 

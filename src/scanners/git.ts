@@ -1,15 +1,18 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Finding, RawDetection, ScanTarget, ScanWarning } from '../types.js';
+import readline from 'node:readline';
+import type { Finding, RawDetection, ScanTarget, ScanWarning, Severity } from '../types.js';
 import {
   computeFindingId,
   detectSecretsInLine,
   detectSecretsInText,
+  getRuleById,
 } from '../detectors/index.js';
 import { auditClaudeSettings, auditMcpConfig } from './config-audit.js';
 import {
+  createOccurrenceCounter,
   DEFAULT_MAX_FILE_SIZE_BYTES,
   isBinaryBuffer,
   stripBom,
@@ -24,13 +27,32 @@ import {
   isMcpConfigPath,
 } from './targets.js';
 
-const GIT_MAX_BUFFER = 10 * 1024 * 1024; // 10 MiB
+const GIT_MAX_BUFFER = 10 * 1024 * 1024; // 10 MiB (only for small metadata/blob commands, never git log)
 
 export interface GitScanOutput {
   findings: Finding[];
   warnings: ScanWarning[];
   filesScanned: number;
   filesSkipped: number;
+}
+
+function getHygieneRuleMeta(
+  ruleId: string,
+  fallback: { name: string; provider: string; severity: Severity },
+): { ruleName: string; provider: string; severity: Severity } {
+  const def = getRuleById(ruleId);
+  if (def) {
+    return {
+      ruleName: def.name,
+      provider: def.provider,
+      severity: def.defaultSeverity,
+    };
+  }
+  return {
+    ruleName: fallback.name,
+    provider: fallback.provider,
+    severity: fallback.severity,
+  };
 }
 
 function getWorkingDirectory(targetPath: string): string | null {
@@ -83,6 +105,18 @@ export function resolveGitRoot(targetPath: string): string | null {
 
   const trimmed = res.stdout.trim();
   return trimmed.length > 0 ? path.resolve(trimmed) : null;
+}
+
+export function resolveGitDir(targetPath: string): string | null {
+  const cwd = getWorkingDirectory(targetPath);
+  if (!cwd) return null;
+
+  const res = runGitText(['rev-parse', '--git-dir'], cwd);
+  if (!res.ok) return null;
+
+  const trimmed = res.stdout.trim();
+  if (!trimmed) return null;
+  return path.resolve(cwd, trimmed);
 }
 
 export function resolveGitHooksDir(targetPath: string): string | null {
@@ -168,9 +202,12 @@ function rawDetectionToStagedFinding(
   d: RawDetection,
   relPath: string,
   absPath: string,
+  nextOcc: (key: string) => number,
 ): Finding {
+  const anchor = d.maskedMatch;
+  const occ = nextOcc(`${d.ruleId}\0${relPath}\0${anchor}`);
   return {
-    id: computeFindingId(d.ruleId, relPath, d.line, d.column, d.rawMatch),
+    id: computeFindingId(d.ruleId, relPath, anchor, occ),
     ruleId: d.ruleId,
     ruleName: d.ruleName,
     provider: d.provider,
@@ -222,7 +259,7 @@ export function scanGitStaged(
       });
     } else {
       warnings.push({
-        code: 'READ_ERROR',
+        code: 'GIT_ERROR',
         message: `Failed to list staged git files: ${
           diffRes.err instanceof Error ? diffRes.err.message : String(diffRes.err)
         }`,
@@ -236,19 +273,36 @@ export function scanGitStaged(
     .filter((p) => p.length > 0)
     .map((p) => toPosixPath(p));
 
+  const hyg001 = getHygieneRuleMeta('AG-HYG-001', {
+    name: 'Tracked .claude/settings.local.json',
+    provider: 'Claude Code',
+    severity: 'critical',
+  });
+  const hyg003 = getHygieneRuleMeta('AG-HYG-003', {
+    name: 'Git-Tracked .env File',
+    provider: 'Environment',
+    severity: 'critical',
+  });
+  const hyg005 = getHygieneRuleMeta('AG-HYG-005', {
+    name: 'Real Secret in .env.example',
+    provider: 'Environment',
+    severity: 'high',
+  });
+
   for (const relPath of stagedPaths) {
     const absPath = path.resolve(repoRoot, relPath);
     const baseName = path.posix.basename(relPath);
+    const nextOcc = createOccurrenceCounter();
 
     // Emit hygiene findings for staged .claude/settings.local.json and non-example .env*
     if (isClaudeLocalSettingsPath(relPath)) {
       findings.push({
-        id: computeFindingId('AG-HYG-001', relPath, 1, 1, relPath),
+        id: computeFindingId('AG-HYG-001', relPath, relPath, 0),
         ruleId: 'AG-HYG-001',
-        ruleName: 'Tracked .claude/settings.local.json',
-        provider: 'claude-code',
+        ruleName: hyg001.ruleName,
+        provider: hyg001.provider,
         category: 'config-hygiene',
-        severity: 'critical',
+        severity: hyg001.severity,
         confidence: 'high',
         file: relPath,
         absolutePath: absPath,
@@ -266,12 +320,12 @@ export function scanGitStaged(
       });
     } else if (isEnvFile(baseName) && !isEnvExampleFile(baseName)) {
       findings.push({
-        id: computeFindingId('AG-HYG-003', relPath, 1, 1, relPath),
+        id: computeFindingId('AG-HYG-003', relPath, relPath, 0),
         ruleId: 'AG-HYG-003',
-        ruleName: 'Git-Tracked .env File',
-        provider: 'dotenv',
+        ruleName: hyg003.ruleName,
+        provider: hyg003.provider,
         category: 'config-hygiene',
-        severity: 'critical',
+        severity: hyg003.severity,
         confidence: 'high',
         file: relPath,
         absolutePath: absPath,
@@ -351,13 +405,14 @@ export function scanGitStaged(
         isExampleFile: true,
       });
       for (const d of detections) {
+        const occ = nextOcc(`AG-HYG-005\0${relPath}\0${d.maskedMatch}`);
         findings.push({
-          id: computeFindingId('AG-HYG-005', relPath, d.line, d.column, d.rawMatch),
+          id: computeFindingId('AG-HYG-005', relPath, d.maskedMatch, occ),
           ruleId: 'AG-HYG-005',
-          ruleName: 'Real Secret in .env.example',
-          provider: d.provider,
+          ruleName: hyg005.ruleName,
+          provider: d.provider || hyg005.provider,
           category: 'config-hygiene',
-          severity: 'high',
+          severity: hyg005.severity,
           confidence: d.confidence,
           file: relPath,
           absolutePath: absPath,
@@ -382,7 +437,7 @@ export function scanGitStaged(
       sourceKind: 'git-staged',
     });
     for (const d of detections) {
-      findings.push(rawDetectionToStagedFinding(d, relPath, absPath));
+      findings.push(rawDetectionToStagedFinding(d, relPath, absPath, nextOcc));
     }
   }
 
@@ -401,10 +456,10 @@ function unquoteGitPath(raw: string): string {
   return toPosixPath(trimmed);
 }
 
-export function scanGitHistory(
+export async function scanGitHistory(
   targetPath: string,
   options?: { maxCommits?: number },
-): GitScanOutput {
+): Promise<GitScanOutput> {
   const findings: Finding[] = [];
   const warnings: ScanWarning[] = [];
   let filesScanned = 0;
@@ -418,8 +473,25 @@ export function scanGitHistory(
   }
   const { repoRoot } = repoCheck;
 
+  // Check if repository has any commits yet (unborn HEAD) before running `git log`
+  const headCheck = runGitText(['rev-parse', '--verify', 'HEAD'], repoRoot);
+  if (!headCheck.ok) {
+    if (isGitUnavailableError(headCheck.err)) {
+      warnings.push({
+        code: 'GIT_UNAVAILABLE',
+        message: 'Git binary is not available on PATH.',
+      });
+    }
+    return { findings, warnings, filesScanned, filesSkipped };
+  }
+
   const logArgs = [
+    '-c',
+    'color.ui=never',
     'log',
+    '--no-color',
+    '--no-ext-diff',
+    '--no-textconv',
     '-n',
     String(maxCommits),
     '--pretty=format:__AG_COMMIT__%h',
@@ -438,117 +510,159 @@ export function scanGitHistory(
     '.env.*',
   ];
 
-  const logRes = runGitText(logArgs, repoRoot);
-  if (!logRes.ok) {
-    if (isGitUnavailableError(logRes.err)) {
-      warnings.push({
-        code: 'GIT_UNAVAILABLE',
-        message: 'Git binary is not available on PATH.',
-      });
-      return { findings, warnings, filesScanned, filesSkipped };
-    }
-    // Empty repo with no commits yet returns non-zero on `git log`; treat gracefully without throwing
-    return { findings, warnings, filesScanned, filesSkipped };
-  }
+  const child = spawn('git', logArgs, {
+    cwd: repoRoot,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
 
-  const lines = logRes.stdout.split(/\r?\n/);
+  let stderrText = '';
+  child.stderr.on('data', (chunk: Buffer) => {
+    if (stderrText.length < 4096) {
+      stderrText += chunk.toString('utf8').slice(0, 4096 - stderrText.length);
+    }
+  });
+
+  let spawnErr: Error | null = null;
+  const closePromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+    child.once('error', (err) => {
+      spawnErr = err;
+      resolve({ code: null, signal: null });
+    });
+    child.once('close', (code, signal) => {
+      resolve({ code, signal });
+    });
+  });
+
   let currentCommit = '';
   let currentFile = '';
   let currentLine = 0;
   const seenFiles = new Set<string>();
   const seenSecretKeys = new Set<string>();
+  const nextOcc = createOccurrenceCounter();
 
   const hunkRe = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
 
-  for (const line of lines) {
-    if (line.startsWith('__AG_COMMIT__')) {
-      currentCommit = line.slice('__AG_COMMIT__'.length).trim();
-      currentFile = '';
-      currentLine = 0;
-      continue;
-    }
+  const rl = readline.createInterface({
+    input: child.stdout,
+    crlfDelay: Infinity,
+  });
 
-    if (line.startsWith('+++ ')) {
-      const targetPart = line.slice(4).trim();
-      if (targetPart === '/dev/null') {
+  try {
+    for await (const line of rl) {
+      if (line.startsWith('__AG_COMMIT__')) {
+        currentCommit = line.slice('__AG_COMMIT__'.length).trim();
         currentFile = '';
-      } else {
-        const cleaned = targetPart.startsWith('b/') ? targetPart.slice(2) : targetPart;
-        currentFile = unquoteGitPath(cleaned);
-        if (currentFile && currentCommit) {
-          seenFiles.add(`${currentCommit}:${currentFile}`);
-        }
+        currentLine = 0;
+        continue;
       }
-      continue;
-    }
 
-    if (line.startsWith('@@ ')) {
-      const match = hunkRe.exec(line);
-      if (match && match[1]) {
-        currentLine = Number.parseInt(match[1], 10);
-      }
-      continue;
-    }
-
-    if (!currentCommit || !currentFile || currentLine <= 0) {
-      continue;
-    }
-
-    if (line.startsWith('+') && !line.startsWith('+++')) {
-      const addedText = line.slice(1);
-      const baseName = path.posix.basename(currentFile);
-      const detections = detectSecretsInLine(addedText, currentLine, {
-        filePath: currentFile,
-        sourceKind: 'git-history',
-        isExampleFile: isEnvExampleFile(baseName),
-      });
-
-      for (const d of detections) {
-        // Deduplicate identical secrets across commits (git log is newest-first, so keep first/most recent)
-        const secretHash = crypto.createHash('sha256').update(d.rawMatch).digest('hex').slice(0, 16);
-        const dedupKey = `${d.ruleId}:${currentFile}:${secretHash}`;
-        if (seenSecretKeys.has(dedupKey)) {
-          continue;
+      if (line.startsWith('+++ ')) {
+        const targetPart = line.slice(4).trim();
+        if (targetPart === '/dev/null') {
+          currentFile = '';
+        } else {
+          const cleaned = targetPart.startsWith('b/') ? targetPart.slice(2) : targetPart;
+          currentFile = unquoteGitPath(cleaned);
+          if (currentFile && currentCommit) {
+            seenFiles.add(`${currentCommit}:${currentFile}`);
+          }
         }
-        seenSecretKeys.add(dedupKey);
+        continue;
+      }
 
-        findings.push({
-          id: computeFindingId(
-            d.ruleId,
-            `${currentFile}@${currentCommit}`,
-            d.line,
-            d.column,
-            d.rawMatch,
-          ),
-          ruleId: d.ruleId,
-          ruleName: d.ruleName,
-          provider: d.provider,
-          category: d.category,
-          severity: d.severity,
-          confidence: d.confidence,
-          file: currentFile,
-          absolutePath: '',
+      if (line.startsWith('@@ ')) {
+        const match = hunkRe.exec(line);
+        if (match && match[1]) {
+          currentLine = Number.parseInt(match[1], 10);
+        }
+        continue;
+      }
+
+      if (!currentCommit || !currentFile || currentLine <= 0) {
+        continue;
+      }
+
+      if (line.startsWith('+') && !line.startsWith('+++')) {
+        const addedText = line.slice(1);
+        const baseName = path.posix.basename(currentFile);
+        const detections = detectSecretsInLine(addedText, currentLine, {
+          filePath: currentFile,
           sourceKind: 'git-history',
-          line: d.line,
-          column: d.column,
-          endColumn: d.endColumn,
-          maskedMatch: d.maskedMatch,
-          maskedSnippet: d.maskedSnippet,
-          message: `${d.ruleName} found in git commit ${currentCommit} (${d.maskedMatch}).`,
-          remediation:
-            'Rotate this credential immediately and purge it from Git history (e.g., `git filter-repo`).',
-          autoFixable: false,
-          suggestedEnvVar: d.suggestedEnvVar,
-          gitCommit: currentCommit,
-          gitTracked: true,
+          isExampleFile: isEnvExampleFile(baseName),
         });
-      }
 
-      currentLine += 1;
-    } else if (line.startsWith(' ')) {
-      currentLine += 1;
+        for (const d of detections) {
+          // Deduplicate identical secrets across commits (git log is newest-first, so keep first/most recent)
+          const secretHash = crypto.createHash('sha256').update(d.rawMatch).digest('hex').slice(0, 16);
+          const dedupKey = `${d.ruleId}:${currentFile}:${secretHash}`;
+          if (seenSecretKeys.has(dedupKey)) {
+            continue;
+          }
+          seenSecretKeys.add(dedupKey);
+
+          const commitDisplay = `${currentFile}@${currentCommit}`;
+          const occ = nextOcc(`${d.ruleId}\0${commitDisplay}\0${d.maskedMatch}`);
+
+          findings.push({
+            id: computeFindingId(d.ruleId, commitDisplay, d.maskedMatch, occ),
+            ruleId: d.ruleId,
+            ruleName: d.ruleName,
+            provider: d.provider,
+            category: d.category,
+            severity: d.severity,
+            confidence: d.confidence,
+            file: currentFile,
+            absolutePath: '',
+            sourceKind: 'git-history',
+            line: d.line,
+            column: d.column,
+            endColumn: d.endColumn,
+            maskedMatch: d.maskedMatch,
+            maskedSnippet: d.maskedSnippet,
+            message: `${d.ruleName} found in git commit ${currentCommit} (${d.maskedMatch}).`,
+            remediation:
+              'Rotate this credential immediately and purge it from Git history (e.g., `git filter-repo`).',
+            autoFixable: false,
+            suggestedEnvVar: d.suggestedEnvVar,
+            gitCommit: currentCommit,
+            gitTracked: true,
+          });
+        }
+
+        currentLine += 1;
+      } else if (line.startsWith(' ')) {
+        currentLine += 1;
+      }
+      // Removed lines ('-') do not advance the new-file line counter
     }
-    // Removed lines ('-') do not advance the new-file line counter
+  } catch (err) {
+    if (spawnErr === null) {
+      spawnErr = err instanceof Error ? err : new Error(String(err));
+    }
+  } finally {
+    rl.close();
+  }
+
+  const { code, signal } = await closePromise;
+  if (spawnErr !== null) {
+    if (isGitUnavailableError(spawnErr)) {
+      warnings.push({
+        code: 'GIT_UNAVAILABLE',
+        message: 'Git binary is not available on PATH.',
+      });
+    } else {
+      warnings.push({
+        code: 'GIT_ERROR',
+        message: `Failed to execute git log: ${spawnErr.message}`,
+      });
+    }
+  } else if (code !== 0) {
+    const detail =
+      stderrText.trim() || (signal ? `terminated by signal ${signal}` : `exit code ${code ?? 'unknown'}`);
+    warnings.push({
+      code: 'GIT_ERROR',
+      message: `git log failed (${detail}).`,
+    });
   }
 
   filesScanned = seenFiles.size;

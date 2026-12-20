@@ -1,6 +1,6 @@
 import type { Confidence, DetectContext, RuleDefinition, Severity, SourceKind } from '../types.js';
 import { isHexString, shannonEntropy } from './entropy.js';
-import { isEnvVarOrTemplateRef, isLikelyFalsePositive } from './filters.js';
+import { hasInlineIgnore, isEnvVarOrTemplateRef, isLikelyFalsePositive } from './filters.js';
 
 export interface SecretMatch {
   start: number; // 0-based inclusive
@@ -16,7 +16,7 @@ export interface SecretDetectorRule {
   definition: RuleDefinition;
   /**
    * Overlap precedence:
-   * - 100: Provider-specific token/key rules (AG-SEC-001..AG-SEC-015)
+   * - 100: Provider-specific token/key rules (AG-SEC-001..AG-SEC-015, AG-SEC-022..AG-SEC-023)
    * -  90: Structural secret formats (DB URI AG-SEC-016, PEM AG-SEC-017, JWT AG-SEC-018)
    * -  80: HTTP Authorization headers (AG-SEC-019)
    * -  60: Inline CLI credential flags (AG-SEC-020)
@@ -76,6 +76,90 @@ const TRIVIAL_DB_PASSWORDS: ReadonlySet<string> = new Set<string>([
   'none',
   'null',
 ]);
+
+const OBVIOUS_DB_PLACEHOLDER_TERMS: readonly string[] = [
+  'your_password',
+  'your-password',
+  'yourpassword',
+  'your_pass',
+  'your-pass',
+  'your_secret',
+  'your-secret',
+  'your_token',
+  'your-token',
+  'your_key',
+  'your-key',
+  'your_api',
+  'your-api',
+  'mypassword',
+  'my_password',
+  'my-password',
+  'changeme',
+  'change_me',
+  'change-me',
+  'placeholder',
+  'replace_me',
+  'replace-me',
+  'insert_here',
+  'example',
+  'sample',
+  'dummy',
+  'fake',
+  'mock',
+  'redacted',
+  'masked',
+  'todo',
+  'test_only',
+  'not_a_real',
+  'xxxx',
+];
+
+function isObviousDbPasswordPlaceholder(pass: string): boolean {
+  const trimmed = pass.trim();
+  if (trimmed.length === 0) {
+    return true;
+  }
+  if (/^\*+$/.test(trimmed) || trimmed.includes('...')) {
+    return true;
+  }
+  const lower = trimmed.toLowerCase();
+  for (const term of OBVIOUS_DB_PLACEHOLDER_TERMS) {
+    if (lower.includes(term)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractDbHost(hostPart: string): string {
+  const authority = hostPart.split(/[/?#]/)[0] ?? '';
+  if (authority.startsWith('[')) {
+    const closeIdx = authority.indexOf(']');
+    return (closeIdx >= 0 ? authority.slice(0, closeIdx + 1) : authority).toLowerCase();
+  }
+  const firstColon = authority.indexOf(':');
+  const lastColon = authority.lastIndexOf(':');
+  if (firstColon !== -1 && firstColon === lastColon) {
+    return authority.slice(0, firstColon).toLowerCase();
+  }
+  return authority.toLowerCase();
+}
+
+function isLocalDbHost(hostOnly: string): boolean {
+  if (
+    hostOnly === 'localhost' ||
+    hostOnly === '127.0.0.1' ||
+    hostOnly === '0.0.0.0' ||
+    hostOnly === '::1' ||
+    hostOnly === '[::1]' ||
+    hostOnly === 'host.docker.internal' ||
+    hostOnly.endsWith('.local')
+  ) {
+    return true;
+  }
+  // Single-label local container/service hostnames (e.g. db, postgres, mysql, redis, mongo)
+  return hostOnly.length > 0 && !hostOnly.includes('.') && !hostOnly.includes(':');
+}
 
 const BENIGN_KEY_SUFFIX_RE =
   /(?:^|[_-])(?:url|uri|endpoint|path|file|dir|directory|name|ref|env|var|variable|header|type|format|length|len|count|max|min|timeout|ttl|expiry|expires|label|prompt|hint|desc|description|placeholder|pattern|regex|schema|field|column|prefix|suffix|version|mode|alg|algorithm|issuer|audience|scope|scopes|enabled|disabled|required|optional|source|target|provider|driver|strategy|policy|rule|rules)$/i;
@@ -175,9 +259,12 @@ function isValidJwtHeader(segment0: string): boolean {
   }
 }
 
-// --- Secret Rules (AG-SEC-001 through AG-SEC-021) ---
+// --- Secret Rules (AG-SEC-001 through AG-SEC-023) ---
 
-const ANTHROPIC_RE = /(?<![A-Za-z0-9_-])sk-ant-(?:api03|admin01)-[A-Za-z0-9_-]{20,120}(?![A-Za-z0-9_-])/g;
+const ANTHROPIC_RE =
+  /(?<![A-Za-z0-9_-])sk-ant-(?:api03|admin01|oat01)-[A-Za-z0-9_-]{20,160}(?![A-Za-z0-9_-])/g;
+const OPENROUTER_KEY_RE = /\bsk-or-v1-[0-9a-fA-F]{64}\b/g;
+const GROQ_KEY_RE = /\bgsk_[A-Za-z0-9]{48,64}\b/g;
 const OPENAI_NEW_RE = /(?<![A-Za-z0-9_-])sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,160}(?![A-Za-z0-9_-])/g;
 const OPENAI_LEGACY_RE = /(?<![A-Za-z0-9])sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}(?![A-Za-z0-9])/g;
 const AWS_ACCESS_KEY_RE = /\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b/g;
@@ -224,11 +311,11 @@ export const SECRET_DETECTOR_RULES: readonly SecretDetectorRule[] = [
   {
     definition: {
       id: 'AG-SEC-001',
-      name: 'Anthropic API Key',
+      name: 'Anthropic API / Claude Code OAuth Key',
       provider: 'Anthropic',
       category: 'secret',
       defaultSeverity: 'critical',
-      description: 'Anthropic API or Admin key detected in plaintext.',
+      description: 'Anthropic API, Admin, or Claude Code OAuth key detected in plaintext.',
       remediation:
         'Revoke the exposed key in the Anthropic Console, rotate it, and reference it via $ANTHROPIC_API_KEY.',
       suggestedEnvVar: 'ANTHROPIC_API_KEY',
@@ -630,6 +717,9 @@ export const SECRET_DETECTOR_RULES: readonly SecretDetectorRule[] = [
     priority: 90,
     isProviderSpecific: true,
     detect: (line, context) => {
+      if (hasInlineIgnore(line)) {
+        return [];
+      }
       const results: SecretMatch[] = [];
       DB_URI_DETECT_RE.lastIndex = 0;
       let m: RegExpExecArray | null;
@@ -643,38 +733,32 @@ export const SECRET_DETECTOR_RULES: readonly SecretDetectorRule[] = [
           continue;
         }
 
-        // Suppress embedded template variables inside password segment (e.g. ${DB_PASS} or {{PASS}})
+        // Suppress embedded template variables inside password segment (e.g. ${DB_PASS}, {{PASS}}, <password>)
         if (/\$\{[^}]+\}|\{\{[^}]+\}\}|<[^>]+>/.test(pass)) {
           continue;
         }
 
+        if (isObviousDbPasswordPlaceholder(pass)) {
+          continue;
+        }
+
         const passLower = pass.toLowerCase();
-        if (TRIVIAL_DB_PASSWORDS.has(passLower)) {
-          continue;
-        }
+        const hostOnly = extractDbHost(hostPart);
+        const isLocalHost = isLocalDbHost(hostOnly);
 
-        if (user.length > 0 && passLower === user.toLowerCase()) {
-          continue;
-        }
-
-        if (isLikelyFalsePositive(pass, { line, filePath: context.filePath, isProviderSpecific: true })) {
-          continue;
-        }
-
-        const authority = hostPart.split('/')[0] ?? '';
-        const hostOnly = authority.startsWith('[')
-          ? authority.slice(0, authority.indexOf(']') + 1).toLowerCase()
-          : (authority.split(':')[0] ?? '').toLowerCase();
-        const isLocalHost =
-          hostOnly === 'localhost' ||
-          hostOnly === '127.0.0.1' ||
-          hostOnly === '0.0.0.0' ||
-          hostOnly === '::1' ||
-          hostOnly === '[::1]' ||
-          hostOnly.endsWith('.local');
-
-        if (isLocalHost && (pass.length < 12 || shannonEntropy(pass) < 3.5)) {
-          continue;
+        if (isLocalHost) {
+          if (TRIVIAL_DB_PASSWORDS.has(passLower)) {
+            continue;
+          }
+          if (user.length > 0 && passLower === user.toLowerCase()) {
+            continue;
+          }
+          if (isLikelyFalsePositive(pass, { line, filePath: context.filePath, isProviderSpecific: true })) {
+            continue;
+          }
+          if (pass.length < 12 || shannonEntropy(pass) < 3.5) {
+            continue;
+          }
         }
 
         results.push({
@@ -1028,9 +1112,43 @@ export const SECRET_DETECTOR_RULES: readonly SecretDetectorRule[] = [
       return results;
     },
   },
+  {
+    definition: {
+      id: 'AG-SEC-022',
+      name: 'OpenRouter API Key',
+      provider: 'OpenRouter',
+      category: 'secret',
+      defaultSeverity: 'critical',
+      description: 'OpenRouter API key detected in plaintext.',
+      remediation:
+        'Revoke the exposed key in OpenRouter Keys settings, rotate it, and reference it via $OPENROUTER_API_KEY.',
+      suggestedEnvVar: 'OPENROUTER_API_KEY',
+      cwe: 'CWE-798',
+    },
+    priority: 100,
+    isProviderSpecific: true,
+    detect: (line, context) => collectRegexMatches(line, OPENROUTER_KEY_RE, context, true),
+  },
+  {
+    definition: {
+      id: 'AG-SEC-023',
+      name: 'Groq API Key',
+      provider: 'Groq',
+      category: 'secret',
+      defaultSeverity: 'high',
+      description: 'Groq API key detected in plaintext.',
+      remediation:
+        'Revoke the exposed key in the Groq Console, rotate it, and reference it via $GROQ_API_KEY.',
+      suggestedEnvVar: 'GROQ_API_KEY',
+      cwe: 'CWE-798',
+    },
+    priority: 100,
+    isProviderSpecific: true,
+    detect: (line, context) => collectRegexMatches(line, GROQ_KEY_RE, context, true),
+  },
 ];
 
-// --- Config & Hygiene Rules (AG-CFG-001..AG-CFG-002, AG-HYG-001..AG-HYG-005) ---
+// --- Config & Hygiene Rules (AG-CFG-001..AG-CFG-002, AG-HYG-001..AG-HYG-006) ---
 
 export const CONFIG_AND_HYGIENE_RULES: readonly RuleDefinition[] = [
   {
@@ -1116,6 +1234,16 @@ export const CONFIG_AND_HYGIENE_RULES: readonly RuleDefinition[] = [
     remediation:
       'Replace the live value with a safe placeholder (e.g. your_api_key_here) and rotate the exposed credential.',
     cwe: 'CWE-798',
+  },
+  {
+    id: 'AG-HYG-006',
+    name: 'Permissive Credential Store Permissions',
+    provider: 'Codex',
+    category: 'config-hygiene',
+    defaultSeverity: 'medium',
+    description: 'Global AI tool credential store file is readable by group or other local users.',
+    remediation: 'Restrict file permissions (for example: chmod 600 ~/.codex/auth.json).',
+    cwe: 'CWE-732',
   },
 ];
 

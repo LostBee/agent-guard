@@ -3,6 +3,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
   analyzeEnvDrift,
+  discoverGlobalTargets,
   discoverLocalTargets,
   parseJsonc,
   resolveGitRoot,
@@ -451,6 +452,343 @@ describe('Global configs, shell history, staged, and git history', () => {
       assert.ok(histFinding, 'Expected git-history finding for removed secret');
       assert.ok(histFinding.gitCommit && histFinding.gitCommit.length >= 4);
       assert.ok(!JSON.stringify(result).includes(key));
+    } finally {
+      tmp.cleanup();
+    }
+  });
+});
+
+describe('v0.2 security & audit regressions (scanners)', () => {
+  it('Bug #1: audits claude_desktop_config.json with autoFixable: false and discovers across Windows/macOS/Linux', async () => {
+    const project = createTempDir();
+    const home = createTempDir('agent-guard-desktop-');
+    try {
+      const ghToken = SYNTHETIC.githubToken();
+      const desktopJson = JSON.stringify({
+        mcpServers: {
+          github: {
+            command: 'npx',
+            args: ['-y', '@modelcontextprotocol/server-github'],
+            env: { GITHUB_TOKEN: ghToken },
+          },
+        },
+      });
+
+      const appData = path.join(home.dir, 'CustomAppData');
+      const xdgConfig = path.join(home.dir, 'CustomXdgConfig');
+      home.write('AppData/Roaming/Claude/claude_desktop_config.json', desktopJson);
+      home.write('Library/Application Support/Claude/claude_desktop_config.json', desktopJson);
+      home.write('.config/Claude/claude_desktop_config.json', desktopJson);
+      home.write('CustomAppData/Claude/claude_desktop_config.json', desktopJson);
+      home.write('CustomXdgConfig/Claude/claude_desktop_config.json', desktopJson);
+
+      const discovered = discoverGlobalTargets(home.dir, {
+        APPDATA: appData,
+        XDG_CONFIG_HOME: xdgConfig,
+      });
+      const desktopPaths = discovered
+        .filter((t) => t.sourceKind === 'claude-desktop-config')
+        .map((t) => t.displayPath);
+      assert.ok(desktopPaths.some((p) => p.includes('AppData/Roaming/Claude/claude_desktop_config.json')));
+      assert.ok(
+        desktopPaths.some((p) => p.includes('Library/Application Support/Claude/claude_desktop_config.json')),
+      );
+      assert.ok(desktopPaths.some((p) => p.includes('.config/Claude/claude_desktop_config.json')));
+      assert.ok(desktopPaths.some((p) => p.includes('CustomAppData/Claude/claude_desktop_config.json')));
+      assert.ok(desktopPaths.some((p) => p.includes('CustomXdgConfig/Claude/claude_desktop_config.json')));
+
+      const result = await scan({
+        targetPath: project.dir,
+        global: true,
+        homeDir: home.dir,
+        env: { APPDATA: appData, XDG_CONFIG_HOME: xdgConfig },
+      });
+      const desktopFindings = result.findings.filter((f) =>
+        f.file.endsWith('claude_desktop_config.json'),
+      );
+      assert.ok(desktopFindings.length >= 1, 'Expected findings for claude_desktop_config.json');
+      assert.ok(
+        desktopFindings.every((f) => f.autoFixable === false),
+        'All claude_desktop_config.json findings must have autoFixable: false',
+      );
+      assert.ok(!JSON.stringify(result).includes(ghToken));
+    } finally {
+      project.cleanup();
+      home.cleanup();
+    }
+  });
+
+  it('Bug #2: scans leftover working-tree .mcp.json.bak files', async () => {
+    const tmp = createTempDir();
+    try {
+      const token = SYNTHETIC.githubToken();
+      tmp.write(
+        '.mcp.json.bak',
+        JSON.stringify({ mcpServers: { gh: { env: { GITHUB_TOKEN: token } } } }),
+      );
+      const result = await scan({ targetPath: tmp.dir });
+      assert.ok(
+        result.findings.some((f) => f.file === '.mcp.json.bak'),
+        'Expected leftover .mcp.json.bak to be scanned',
+      );
+      assert.ok(!JSON.stringify(result).includes(token));
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it('Bug #3: LOG_PASSTHROUGH in .mcp.json produces 0 findings', async () => {
+    const tmp = createTempDir();
+    try {
+      tmp.write(
+        '.mcp.json',
+        JSON.stringify({
+          mcpServers: {
+            logger: {
+              command: 'node',
+              args: ['server.js'],
+              env: {
+                LOG_PASSTHROUGH: 'stdout-and-stderr-v2',
+              },
+            },
+          },
+        }),
+      );
+      const result = await scan({ targetPath: tmp.dir });
+      assert.equal(
+        result.findings.length,
+        0,
+        `Expected 0 findings for LOG_PASSTHROUGH, got: ${JSON.stringify(result.findings)}`,
+      );
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it('Bug #5: --git-history finds committed secret with color.ui=always and streams past 11+ MiB commit', async () => {
+    const tmp = createTempDir();
+    try {
+      initGitRepo(tmp.dir);
+      runGit(tmp.dir, ['config', '--local', 'color.ui', 'always']);
+
+      const earlyKey = SYNTHETIC.anthropicKey();
+      tmp.write('CLAUDE.md', sampleClaudeMd(earlyKey));
+      gitCommitAll(tmp.dir, 'early secret commit');
+
+      // Add an 11+ MiB CLAUDE.md commit to verify streaming past any 10 MiB buffer cap
+      const largeContent = '# Large doc\n' + 'x'.repeat(11 * 1024 * 1024) + '\n';
+      tmp.write('CLAUDE.md', largeContent);
+      gitCommitAll(tmp.dir, 'large claude md commit');
+
+      tmp.write('CLAUDE.md', sampleClaudeMd());
+      gitCommitAll(tmp.dir, 'cleanup');
+
+      const result = await scan({ targetPath: tmp.dir, gitHistory: true, maxCommits: 20 });
+      const gitErrors = result.warnings.filter((w) => w.code === 'GIT_ERROR');
+      assert.equal(gitErrors.length, 0, `Unexpected GIT_ERROR warnings: ${JSON.stringify(gitErrors)}`);
+
+      const found = result.findings.find(
+        (f) => f.sourceKind === 'git-history' && f.ruleId === 'AG-SEC-001',
+      );
+      assert.ok(found, 'Expected git-history finding past 11+ MiB commit with color.ui=always');
+      assert.ok(!JSON.stringify(result).includes(earlyKey));
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it('Bug #6: Finding.id is line-independent and independent of rawSecret when jsonPath is used', async () => {
+    const tmpA = createTempDir();
+    const tmpB = createTempDir();
+    try {
+      const key1 = SYNTHETIC.anthropicKey();
+      const key2 = SYNTHETIC.anthropicOAuthKey();
+
+      tmpA.write('CLAUDE.md', sampleClaudeMd(key1));
+      tmpB.write('CLAUDE.md', '\n\n\n\n\n' + sampleClaudeMd(key1));
+
+      const resA = await scan({ targetPath: tmpA.dir });
+      const resB = await scan({ targetPath: tmpB.dir });
+      const fA = resA.findings.find((f) => f.ruleId === 'AG-SEC-001');
+      const fB = resB.findings.find((f) => f.ruleId === 'AG-SEC-001');
+      assert.ok(fA && fB);
+      assert.notEqual(fA.line, fB.line, 'Secret should be shifted down by 5 lines');
+      assert.equal(fA.id, fB.id, 'Finding.id must remain identical across line shifts');
+
+      tmpA.write(
+        '.cursor/mcp.json',
+        JSON.stringify({ mcpServers: { s: { env: { ANTHROPIC_API_KEY: key1 } } } }),
+      );
+      tmpB.write(
+        '.cursor/mcp.json',
+        JSON.stringify({ mcpServers: { s: { env: { ANTHROPIC_API_KEY: key2 } } } }),
+      );
+
+      const jsonA = await scan({ targetPath: tmpA.dir });
+      const jsonB = await scan({ targetPath: tmpB.dir });
+      const jfA = jsonA.findings.find((f) => f.jsonPath === 'mcpServers.s.env.ANTHROPIC_API_KEY');
+      const jfB = jsonB.findings.find((f) => f.jsonPath === 'mcpServers.s.env.ANTHROPIC_API_KEY');
+      assert.ok(jfA && jfB);
+      assert.equal(jfA.id, jfB.id, 'Finding.id must be independent of rawSecret for same jsonPath');
+    } finally {
+      tmpA.cleanup();
+      tmpB.cleanup();
+    }
+  });
+
+  it('audits ~/.claude.json projects.<path>.mcpServers', async () => {
+    const project = createTempDir();
+    const home = createTempDir('agent-guard-claude-home-');
+    try {
+      const ghToken = SYNTHETIC.githubToken();
+      home.write(
+        '.claude.json',
+        JSON.stringify({
+          projects: {
+            '/tmp/my-app': {
+              mcpServers: {
+                github: {
+                  command: 'npx',
+                  args: ['-y', '@modelcontextprotocol/server-github'],
+                  env: { GITHUB_TOKEN: ghToken },
+                },
+              },
+            },
+          },
+        }),
+      );
+
+      const result = await scan({ targetPath: project.dir, global: true, homeDir: home.dir });
+      const found = result.findings.find(
+        (f) =>
+          f.file === '~/.claude.json' &&
+          f.jsonPath === 'projects./tmp/my-app.mcpServers.github.env.GITHUB_TOKEN',
+      );
+      assert.ok(
+        found || result.findings.some((f) => f.file === '~/.claude.json' && f.jsonPath?.includes('mcpServers.github.env.GITHUB_TOKEN')),
+        `Expected finding in ~/.claude.json projects.<path>.mcpServers, got: ${JSON.stringify(result.findings)}`,
+      );
+      assert.ok(!JSON.stringify(result).includes(ghToken));
+    } finally {
+      project.cleanup();
+      home.cleanup();
+    }
+  });
+
+  it('audits .claude/{hooks,commands,agents} and MCP headers & url', async () => {
+    const tmp = createTempDir();
+    try {
+      const slackWebhook = SYNTHETIC.slackWebhook();
+      const deployKey = SYNTHETIC.openRouterKey();
+      const reviewerKey = SYNTHETIC.groqKey();
+      const headerToken = SYNTHETIC.bearerToken();
+      const urlToken = SYNTHETIC.cliToken();
+
+      tmp.write('.claude/hooks/notify.sh', `#!/bin/sh\ncurl -X POST ${slackWebhook}\n`);
+      tmp.write('.claude/commands/deploy.md', `Use OPENROUTER_API_KEY=${deployKey}\n`);
+      tmp.write('.claude/agents/reviewer.md', `GROQ_API_KEY=${reviewerKey}\n`);
+      tmp.write(
+        '.mcp.json',
+        JSON.stringify({
+          mcpServers: {
+            remote: {
+              url: `https://mcp.example.com/sse?api_key=${urlToken}`,
+              headers: {
+                Authorization: `Bearer ${headerToken}`,
+              },
+            },
+          },
+        }),
+      );
+
+      const result = await scan({ targetPath: tmp.dir });
+      assert.ok(result.findings.some((f) => f.file === '.claude/hooks/notify.sh' && f.ruleId === 'AG-SEC-009'));
+      assert.ok(result.findings.some((f) => f.file === '.claude/commands/deploy.md' && f.ruleId === 'AG-SEC-022'));
+      assert.ok(result.findings.some((f) => f.file === '.claude/agents/reviewer.md' && f.ruleId === 'AG-SEC-023'));
+      assert.ok(result.findings.some((f) => f.file === '.mcp.json' && f.jsonPath === 'mcpServers.remote.headers.Authorization'));
+      assert.ok(result.findings.some((f) => f.file === '.mcp.json' && f.jsonPath === 'mcpServers.remote.url'));
+
+      const serialized = JSON.stringify(result);
+      for (const secret of [slackWebhook, deployKey, reviewerKey, headerToken, urlToken]) {
+        assert.ok(!serialized.includes(secret), 'Scan output must not leak raw secret');
+      }
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it('does NOT flag global ~/.codex/auth.json as leaked tokens, while project-local .codex/auth.json IS flagged', async () => {
+    const project = createTempDir();
+    const home = createTempDir('agent-guard-codex-');
+    try {
+      const globalToken = SYNTHETIC.openaiKey();
+      const localToken = SYNTHETIC.openaiKey();
+
+      home.write('.codex/auth.json', JSON.stringify({ OPENAI_API_KEY: globalToken }));
+      project.write('.codex/auth.json', JSON.stringify({ OPENAI_API_KEY: localToken }));
+
+      const result = await scan({ targetPath: project.dir, global: true, homeDir: home.dir });
+      const globalSecretFindings = result.findings.filter(
+        (f) => f.file === '~/.codex/auth.json' && f.category === 'secret',
+      );
+      assert.equal(globalSecretFindings.length, 0, 'Global ~/.codex/auth.json must not be flagged as leaked tokens');
+
+      const localSecretFindings = result.findings.filter(
+        (f) => f.file === '.codex/auth.json' && f.category === 'secret',
+      );
+      assert.ok(localSecretFindings.length >= 1, 'Project-local .codex/auth.json MUST be flagged');
+    } finally {
+      project.cleanup();
+      home.cleanup();
+    }
+  });
+
+  it('honors .agent-guard.json ignoreIds, ignorePaths, and ignoreRules', async () => {
+    const tmp = createTempDir();
+    try {
+      const key = SYNTHETIC.anthropicKey();
+      const gh = SYNTHETIC.githubToken();
+      const groq = SYNTHETIC.groqKey();
+
+      tmp.write('CLAUDE.md', sampleClaudeMd(key));
+      tmp.write('.claude/commands/ignored.md', `GITHUB_TOKEN=${gh}\n`);
+      tmp.write('AGENTS.md', `GROQ_API_KEY=${groq}\n`);
+
+      const baseline = await scan({ targetPath: tmp.dir });
+      const keyFinding = baseline.findings.find((f) => f.file === 'CLAUDE.md' && f.ruleId === 'AG-SEC-001');
+      assert.ok(keyFinding, 'Baseline must detect CLAUDE.md key');
+
+      tmp.write(
+        '.agent-guard.json',
+        JSON.stringify({
+          ignoreIds: [keyFinding.id],
+          ignorePaths: ['.claude/commands/ignored.md'],
+          ignoreRules: ['AG-SEC-023'],
+        }),
+      );
+
+      const filtered = await scan({ targetPath: tmp.dir });
+      assert.equal(filtered.findings.length, 0, `Expected 0 findings after .agent-guard.json, got: ${JSON.stringify(filtered.findings)}`);
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it('--all-files finds secrets in source files outside AI configs', async () => {
+    const tmp = createTempDir();
+    try {
+      const key = SYNTHETIC.openRouterKey();
+      tmp.write('src/app.ts', `export const key = "${key}";\n`);
+
+      const defaultScan = await scan({ targetPath: tmp.dir });
+      assert.equal(defaultScan.findings.length, 0, 'Default scan should skip src/app.ts');
+
+      const allScan = await scan({ targetPath: tmp.dir, allFiles: true });
+      assert.ok(
+        allScan.findings.some((f) => f.file === 'src/app.ts' && f.ruleId === 'AG-SEC-022'),
+        'Expected --all-files to detect secret in src/app.ts',
+      );
+      assert.ok(!JSON.stringify(allScan).includes(key));
     } finally {
       tmp.cleanup();
     }

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  AgentGuardConfig,
   Category,
   Finding,
   RawDetection,
@@ -12,15 +13,21 @@ import type {
   Severity,
 } from '../types.js';
 import { SEVERITY_RANK, VERSION } from '../types.js';
-import { computeFindingId, detectSecretsInText } from '../detectors/index.js';
+import { computeFindingId, detectSecretsInText, getRuleById } from '../detectors/index.js';
 import {
   auditClaudeSettings,
   auditMcpConfig,
   hasClaudeEnvDenyRules,
   hasCursorEnvIgnore,
+  isEnvVarReference,
+  isHardcodedMcpEnvSecret,
+  isSecretEnvKey,
+  SECRET_ENV_KEY_RE,
 } from './config-audit.js';
 import {
+  createOccurrenceCounter,
   DEFAULT_MAX_FILE_SIZE_BYTES,
+  isBinaryBuffer,
   safeReadTextFile,
   toPosixPath,
   toPosixRelative,
@@ -28,6 +35,7 @@ import {
 import {
   getGitTrackedFiles,
   isGitIgnored,
+  resolveGitDir,
   resolveGitHooksDir,
   resolveGitRoot,
   scanGitHistory,
@@ -39,6 +47,7 @@ import {
   analyzeEnvDrift,
   discoverGlobalTargets,
   discoverLocalTargets,
+  isBakFile,
   isClaudeLocalSettingsPath,
   isClaudeSettingsPath,
   isEnvExampleFile,
@@ -48,16 +57,45 @@ import {
 export {
   safeReadTextFile,
   toPosixRelative,
+  isBinaryBuffer,
   stripJsonComments,
   parseJsonc,
   discoverLocalTargets,
   discoverGlobalTargets,
   analyzeEnvDrift,
   resolveGitRoot,
+  resolveGitDir,
   resolveGitHooksDir,
   getGitTrackedFiles,
   isGitIgnored,
+  SECRET_ENV_KEY_RE,
+  isSecretEnvKey,
+  isEnvVarReference,
+  isHardcodedMcpEnvSecret,
 };
+
+function getHygieneRuleMeta(
+  ruleId: string,
+  fallback: { name: string; provider: string; severity: Severity },
+): { ruleName: string; provider: string; severity: Severity } {
+  const def = getRuleById(ruleId);
+  if (def) {
+    return {
+      ruleName: def.name,
+      provider: def.provider,
+      severity: def.defaultSeverity,
+    };
+  }
+  return {
+    ruleName: fallback.name,
+    provider: fallback.provider,
+    severity: fallback.severity,
+  };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 
 function isExistingDirectory(dirPath: string): boolean {
   try {
@@ -67,13 +105,194 @@ function isExistingDirectory(dirPath: string): boolean {
   }
 }
 
+function isGlobalCodexAuthTarget(target: ScanTarget): boolean {
+  if (!target.isGlobal) return false;
+  const lower = toPosixPath(target.displayPath).toLowerCase();
+  return lower === '~/.codex/auth.json' || lower.endsWith('/.codex/auth.json');
+}
+
+function extractStringArrayField(
+  obj: Record<string, unknown>,
+  fieldName: string,
+  displayPath: string,
+  warnings: ScanWarning[],
+): string[] | undefined {
+  const raw = obj[fieldName];
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    warnings.push({
+      code: 'INVALID_JSON',
+      file: displayPath,
+      message: `Ignoring invalid "${fieldName}" in ${displayPath}: expected an array of strings.`,
+    });
+    return undefined;
+  }
+  const strings: string[] = [];
+  let hadNonString = false;
+  for (const item of raw) {
+    if (typeof item === 'string' && item.trim().length > 0) {
+      strings.push(item.trim());
+    } else if (typeof item !== 'string') {
+      hadNonString = true;
+    }
+  }
+  if (hadNonString) {
+    warnings.push({
+      code: 'INVALID_JSON',
+      file: displayPath,
+      message: `Some non-string entries in "${fieldName}" in ${displayPath} were ignored.`,
+    });
+  }
+  return strings;
+}
+
+/**
+ * Loads `.agent-guard.json` (or a custom ignore config path) using JSONC parsing.
+ */
+export function loadIgnoreConfig(
+  rootPath: string,
+  customPath?: string,
+): { config: AgentGuardConfig; warnings: ScanWarning[] } {
+  const warnings: ScanWarning[] = [];
+  const resolvedRoot = path.resolve(rootPath);
+  const configPath = customPath
+    ? path.resolve(resolvedRoot, customPath)
+    : path.join(resolvedRoot, '.agent-guard.json');
+  const displayPath = customPath ? toPosixPath(customPath) : '.agent-guard.json';
+
+  let exists = false;
+  try {
+    exists = fs.statSync(configPath).isFile();
+  } catch {
+    exists = false;
+  }
+
+  if (!exists) {
+    if (customPath) {
+      warnings.push({
+        code: 'PATH_NOT_FOUND',
+        file: displayPath,
+        message: `Ignore config file not found: ${displayPath}`,
+      });
+    }
+    return { config: {}, warnings };
+  }
+
+  const read = safeReadTextFile(configPath);
+  if (!read.ok || read.content === undefined) {
+    if (read.warning) {
+      warnings.push({ ...read.warning, file: displayPath });
+    }
+    return { config: {}, warnings };
+  }
+
+  const parsed = parseJsonc<unknown>(read.content);
+  if (!parsed.ok) {
+    warnings.push({
+      code: 'INVALID_JSON',
+      file: displayPath,
+      message: `Failed to parse ignore config ${displayPath}: ${parsed.error}`,
+    });
+    return { config: {}, warnings };
+  }
+
+  if (!isPlainObject(parsed.value)) {
+    warnings.push({
+      code: 'INVALID_JSON',
+      file: displayPath,
+      message: `Invalid ignore config ${displayPath}: expected a JSON object.`,
+    });
+    return { config: {}, warnings };
+  }
+
+  const config: AgentGuardConfig = {};
+  const ignoreIds = extractStringArrayField(parsed.value, 'ignoreIds', displayPath, warnings);
+  const ignorePaths = extractStringArrayField(parsed.value, 'ignorePaths', displayPath, warnings);
+  const ignoreRules = extractStringArrayField(parsed.value, 'ignoreRules', displayPath, warnings);
+
+  if (ignoreIds !== undefined) config.ignoreIds = ignoreIds;
+  if (ignorePaths !== undefined) config.ignorePaths = ignorePaths;
+  if (ignoreRules !== undefined) config.ignoreRules = ignoreRules;
+
+  return { config, warnings };
+}
+
+function globToRegExp(glob: string): RegExp {
+  let regexStr = '^';
+  let i = 0;
+  while (i < glob.length) {
+    const ch = glob[i]!;
+    if (ch === '*') {
+      if (glob[i + 1] === '*') {
+        // Consume `**/` or `**`
+        if (glob[i + 2] === '/') {
+          regexStr += '(?:.*/)?';
+          i += 3;
+        } else {
+          regexStr += '.*';
+          i += 2;
+        }
+      } else {
+        regexStr += '[^/]*';
+        i += 1;
+      }
+    } else if (ch === '?') {
+      regexStr += '[^/]';
+      i += 1;
+    } else if (/[.+^${}()|[\]\\]/.test(ch)) {
+      regexStr += `\\${ch}`;
+      i += 1;
+    } else {
+      regexStr += ch;
+      i += 1;
+    }
+  }
+  regexStr += '$';
+  return new RegExp(regexStr);
+}
+
+function matchesIgnorePath(filePath: string, pattern: string): boolean {
+  const normFile = toPosixPath(filePath).replace(/^\.\//, '');
+  const normPattern = toPosixPath(pattern).replace(/^\.\//, '');
+  if (!normPattern) return false;
+
+  if (normPattern.includes('*') || normPattern.includes('?')) {
+    return globToRegExp(normPattern).test(normFile);
+  }
+
+  if (normFile === normPattern) return true;
+  const dirPrefix = normPattern.endsWith('/') ? normPattern : `${normPattern}/`;
+  if (normFile.startsWith(dirPrefix)) return true;
+  return normFile.includes(normPattern);
+}
+
+function applyIgnoreConfig(findings: readonly Finding[], config: AgentGuardConfig): Finding[] {
+  const ignoreIdSet = config.ignoreIds ? new Set(config.ignoreIds) : null;
+  const ignoreRuleSet = config.ignoreRules ? new Set(config.ignoreRules) : null;
+  const ignorePaths = config.ignorePaths && config.ignorePaths.length > 0 ? config.ignorePaths : null;
+
+  if (!ignoreIdSet && !ignoreRuleSet && !ignorePaths) {
+    return [...findings];
+  }
+
+  return findings.filter((f) => {
+    if (ignoreIdSet && ignoreIdSet.has(f.id)) return false;
+    if (ignoreRuleSet && ignoreRuleSet.has(f.ruleId)) return false;
+    if (ignorePaths && ignorePaths.some((p) => matchesIgnorePath(f.file, p))) return false;
+    return true;
+  });
+}
+
 function detectionToFinding(
   d: RawDetection,
   target: ScanTarget,
+  nextOcc: (key: string) => number,
   gitTracked?: boolean,
 ): Finding {
+  const anchor = d.maskedMatch;
+  const occ = nextOcc(`${d.ruleId}\0${target.displayPath}\0${anchor}`);
   return {
-    id: computeFindingId(d.ruleId, target.displayPath, d.line, d.column, d.rawMatch),
+    id: computeFindingId(d.ruleId, target.displayPath, anchor, occ),
     ruleId: d.ruleId,
     ruleName: d.ruleName,
     provider: d.provider,
@@ -121,19 +340,24 @@ function scanRegularTarget(
     return { scanned: true, skipped: false };
   }
 
-  if (target.sourceKind === 'mcp-config' || isMcpConfigPath(posixPath)) {
+  if (
+    target.sourceKind === 'mcp-config' ||
+    target.sourceKind === 'claude-desktop-config' ||
+    isMcpConfigPath(posixPath)
+  ) {
     const audited = auditMcpConfig(content, target, gitTracked);
     findings.push(...audited.findings);
     warnings.push(...audited.warnings);
     return { scanned: true, skipped: false };
   }
 
+  const nextOcc = createOccurrenceCounter();
   const detections = detectSecretsInText(content, {
     filePath: target.displayPath,
     sourceKind: target.sourceKind,
   });
   for (const d of detections) {
-    findings.push(detectionToFinding(d, target, gitTracked));
+    findings.push(detectionToFinding(d, target, nextOcc, gitTracked));
   }
 
   return { scanned: true, skipped: false };
@@ -226,6 +450,42 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
     });
   }
 
+  // Load .agent-guard.json (or custom ignoreConfigPath)
+  const ignoreRoot = targetExists && isExistingDirectory(rootPath) ? rootPath : path.dirname(rootPath);
+  const loadedIgnore = loadIgnoreConfig(ignoreRoot, options.ignoreConfigPath);
+  warnings.push(...loadedIgnore.warnings);
+
+  const hyg001 = getHygieneRuleMeta('AG-HYG-001', {
+    name: 'Tracked .claude/settings.local.json',
+    provider: 'Claude Code',
+    severity: 'critical',
+  });
+  const hyg002 = getHygieneRuleMeta('AG-HYG-002', {
+    name: 'Unignored .claude/settings.local.json',
+    provider: 'Claude Code',
+    severity: 'high',
+  });
+  const hyg003 = getHygieneRuleMeta('AG-HYG-003', {
+    name: 'Git-Tracked .env File',
+    provider: 'Environment',
+    severity: 'critical',
+  });
+  const hyg004 = getHygieneRuleMeta('AG-HYG-004', {
+    name: 'Missing AI Agent .env Deny Protection',
+    provider: 'AI Agent',
+    severity: 'medium',
+  });
+  const hyg005 = getHygieneRuleMeta('AG-HYG-005', {
+    name: 'Real Secret in .env.example',
+    provider: 'Environment',
+    severity: 'high',
+  });
+  const hyg006 = getHygieneRuleMeta('AG-HYG-006', {
+    name: 'Overly Permissive Codex Auth File',
+    provider: 'OpenAI Codex',
+    severity: 'medium',
+  });
+
   // 1. Local target scanning
   let envDrift: ScanResult['envDrift'];
   if (local && targetExists) {
@@ -244,7 +504,7 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
       return isGitIgnored(gitRoot, relFromGit);
     };
 
-    const targets = discoverLocalTargets(rootPath, warnings);
+    const targets = discoverLocalTargets(rootPath, warnings, { allFiles: options.allFiles });
     let hasLocalNonExampleEnv = false;
 
     for (const target of targets) {
@@ -255,12 +515,12 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
       if (isClaudeLocalSettingsPath(target.displayPath) && gitRoot) {
         if (tracked) {
           findings.push({
-            id: computeFindingId('AG-HYG-001', target.displayPath, 1, 1, target.displayPath),
+            id: computeFindingId('AG-HYG-001', target.displayPath, target.displayPath, 0),
             ruleId: 'AG-HYG-001',
-            ruleName: 'Tracked .claude/settings.local.json',
-            provider: 'claude-code',
+            ruleName: hyg001.ruleName,
+            provider: hyg001.provider,
             category: 'config-hygiene',
-            severity: 'critical',
+            severity: hyg001.severity,
             confidence: 'high',
             file: target.displayPath,
             absolutePath: target.absolutePath,
@@ -278,12 +538,12 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
           });
         } else if (!isIgnoredInGit(target.absolutePath)) {
           findings.push({
-            id: computeFindingId('AG-HYG-002', target.displayPath, 1, 1, target.displayPath),
+            id: computeFindingId('AG-HYG-002', target.displayPath, target.displayPath, 0),
             ruleId: 'AG-HYG-002',
-            ruleName: 'Unignored .claude/settings.local.json',
-            provider: 'claude-code',
+            ruleName: hyg002.ruleName,
+            provider: hyg002.provider,
             category: 'config-hygiene',
-            severity: 'high',
+            severity: hyg002.severity,
             confidence: 'high',
             file: target.displayPath,
             absolutePath: target.absolutePath,
@@ -302,8 +562,8 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
         }
       }
 
-      // .env* file hygiene rules per spec §5.2
-      if (target.sourceKind === 'env-file') {
+      // .env* file hygiene rules per spec §5.2 (leftover .env*.bak copies fall through and are scanned)
+      if (target.sourceKind === 'env-file' && !isBakFile(baseName)) {
         if (isEnvExampleFile(baseName)) {
           const read = safeReadTextFile(target.absolutePath, maxBytes);
           if (!read.ok || read.content === undefined) {
@@ -314,19 +574,21 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
             continue;
           }
           filesScanned += 1;
+          const nextOcc = createOccurrenceCounter();
           const detections = detectSecretsInText(read.content, {
             filePath: target.displayPath,
             sourceKind: 'env-file',
             isExampleFile: true,
           });
           for (const d of detections) {
+            const occ = nextOcc(`AG-HYG-005\0${target.displayPath}\0${d.maskedMatch}`);
             findings.push({
-              id: computeFindingId('AG-HYG-005', target.displayPath, d.line, d.column, d.rawMatch),
+              id: computeFindingId('AG-HYG-005', target.displayPath, d.maskedMatch, occ),
               ruleId: 'AG-HYG-005',
-              ruleName: 'Real Secret in .env.example',
-              provider: d.provider,
+              ruleName: hyg005.ruleName,
+              provider: d.provider || hyg005.provider,
               category: 'config-hygiene',
-              severity: 'high',
+              severity: hyg005.severity,
               confidence: d.confidence,
               file: target.displayPath,
               absolutePath: target.absolutePath,
@@ -351,12 +613,12 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
         hasLocalNonExampleEnv = true;
         if (gitRoot && tracked) {
           findings.push({
-            id: computeFindingId('AG-HYG-003', target.displayPath, 1, 1, target.displayPath),
+            id: computeFindingId('AG-HYG-003', target.displayPath, target.displayPath, 0),
             ruleId: 'AG-HYG-003',
-            ruleName: 'Git-Tracked .env File',
-            provider: 'dotenv',
+            ruleName: hyg003.ruleName,
+            provider: hyg003.provider,
             category: 'config-hygiene',
-            severity: 'critical',
+            severity: hyg003.severity,
             confidence: 'high',
             file: target.displayPath,
             absolutePath: target.absolutePath,
@@ -381,12 +643,13 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
             continue;
           }
           filesScanned += 1;
+          const nextOcc = createOccurrenceCounter();
           const detections = detectSecretsInText(read.content, {
             filePath: target.displayPath,
             sourceKind: 'env-file',
           });
           for (const d of detections) {
-            findings.push(detectionToFinding(d, target, true));
+            findings.push(detectionToFinding(d, target, nextOcc, true));
           }
         } else {
           // Properly gitignored (or non-git local dev) .env: do NOT spam line-level secrets
@@ -395,7 +658,7 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
         continue;
       }
 
-      // Regular AI config / instruction target
+      // Regular AI config / instruction / backup / --all-files target
       const outcome = scanRegularTarget(target, maxBytes, findings, warnings, tracked);
       if (outcome.scanned) filesScanned += 1;
       if (outcome.skipped) filesSkipped += 1;
@@ -409,12 +672,12 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
       if (hasClaudeDir && !hasClaudeEnvDenyRules(rootPath)) {
         const settingsAbs = path.join(rootPath, '.claude', 'settings.json');
         findings.push({
-          id: computeFindingId('AG-HYG-004', '.claude/settings.json', 1, 1, 'claude-env-deny'),
+          id: computeFindingId('AG-HYG-004', '.claude/settings.json', 'claude-env-deny', 0),
           ruleId: 'AG-HYG-004',
-          ruleName: 'Missing AI Agent .env Deny Protection',
-          provider: 'claude-code',
+          ruleName: hyg004.ruleName,
+          provider: hyg004.provider,
           category: 'config-hygiene',
-          severity: 'medium',
+          severity: hyg004.severity,
           confidence: 'high',
           file: '.claude/settings.json',
           absolutePath: settingsAbs,
@@ -434,12 +697,12 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
       if (hasCursorDir && !hasCursorEnvIgnore(rootPath)) {
         const cursorIgnoreAbs = path.join(rootPath, '.cursorignore');
         findings.push({
-          id: computeFindingId('AG-HYG-004', '.cursorignore', 1, 1, 'cursor-env-ignore'),
+          id: computeFindingId('AG-HYG-004', '.cursorignore', 'cursor-env-ignore', 0),
           ruleId: 'AG-HYG-004',
-          ruleName: 'Missing AI Agent .env Deny Protection',
-          provider: 'cursor',
+          ruleName: hyg004.ruleName,
+          provider: hyg004.provider,
           category: 'config-hygiene',
-          severity: 'medium',
+          severity: hyg004.severity,
           confidence: 'high',
           file: '.cursorignore',
           absolutePath: cursorIgnoreAbs,
@@ -464,6 +727,42 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
   if (globalMode) {
     const globalTargets = discoverGlobalTargets(options.homeDir, options.env);
     for (const target of globalTargets) {
+      // Global ~/.codex/auth.json is an intentional credential store: check POSIX permissions only
+      if (isGlobalCodexAuthTarget(target)) {
+        filesScanned += 1;
+        if (process.platform !== 'win32') {
+          try {
+            const st = fs.statSync(target.absolutePath);
+            if ((st.mode & 0o077) !== 0) {
+              const octalMode = (st.mode & 0o777).toString(8).padStart(3, '0');
+              findings.push({
+                id: computeFindingId('AG-HYG-006', target.displayPath, 'codex-auth-permissions', 0),
+                ruleId: 'AG-HYG-006',
+                ruleName: hyg006.ruleName,
+                provider: hyg006.provider,
+                category: 'config-hygiene',
+                severity: hyg006.severity,
+                confidence: 'high',
+                file: target.displayPath,
+                absolutePath: target.absolutePath,
+                sourceKind: 'codex-config',
+                line: 1,
+                column: 1,
+                endColumn: 1,
+                maskedMatch: `mode ${octalMode}`,
+                maskedSnippet: `${target.displayPath} has permissions ${octalMode}`,
+                message: `${target.displayPath} is readable by other users (mode ${octalMode}); restrict permissions with \`chmod 600 ${target.displayPath}\`.`,
+                remediation: `Restrict permissions to owner-only: \`chmod 600 ${target.displayPath}\`.`,
+                autoFixable: false,
+              });
+            }
+          } catch {
+            // Unable to stat; skip silently
+          }
+        }
+        continue;
+      }
+
       const outcome = scanRegularTarget(target, maxBytes, findings, warnings);
       if (outcome.scanned) filesScanned += 1;
       if (outcome.skipped) filesSkipped += 1;
@@ -481,7 +780,7 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
 
   // 4. Git history scanning (--git-history)
   if (gitHistory && targetExists) {
-    const historyRes = scanGitHistory(rootPath, { maxCommits: options.maxCommits });
+    const historyRes = await scanGitHistory(rootPath, { maxCommits: options.maxCommits });
     findings.push(...historyRes.findings);
     warnings.push(...historyRes.warnings);
     filesScanned += historyRes.filesScanned;
@@ -501,7 +800,8 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
     filesSkipped += shellRes.filesSkipped;
   }
 
-  const finalFindings = deduplicateAndSortFindings(findings);
+  const dedupedFindings = deduplicateAndSortFindings(findings);
+  const finalFindings = applyIgnoreConfig(dedupedFindings, loadedIgnore.config);
   const durationMs = Math.max(0, Date.now() - startMs);
   const summary = buildSummary(finalFindings, filesScanned, filesSkipped, durationMs);
 

@@ -54,7 +54,7 @@ const PEM_HEADER_RE = /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/;
 const STRIPE_PUBLISHABLE_RE = /^pk_(?:live|test)_[0-9a-zA-Z]+$/;
 
 const KNOWN_PROVIDER_PREFIX_RE =
-  /^(?:sk-ant-(?:api03|admin01)-|sk-(?:proj|svcacct|admin)-|sk-|github_pat_|(?:ghp|gho|ghu|ghs|ghr)_|(?:glpat|gldt|glrt)-|(?:sk|rk)_live_|xox[baprs]-|npm_|pypi-AgEIcHlwaS5vcmc|hf_|sbp_|sb_secret_|AIza|(?:AKIA|ASIA|ABIA|ACCA)|SK)/;
+  /^(?:sk-ant-(?:api03|admin01|oat01)-|sk-or-v1-|sk-(?:proj|svcacct|admin)-|sk-|github_pat_|(?:ghp|gho|ghu|ghs|ghr)_|(?:glpat|gldt|glrt)-|(?:sk|rk)_live_|xox[baprs]-|npm_|pypi-AgEIcHlwaS5vcmc|hf_|sbp_|sb_secret_|gsk_|AIza|(?:AKIA|ASIA|ABIA|ACCA)|SK)/;
 
 export function hasInlineIgnore(line: string): boolean {
   return INLINE_IGNORE_RE.test(line);
@@ -155,7 +155,7 @@ export function isLikelyFalsePositive(
     return true;
   }
 
-  // Already-masked values (e.g. "****" or "sk-ant-a...9kQz")
+  // Already-masked values (e.g. "****" or "ab...yz")
   if (/^\*+$/.test(trimmed) || (!options?.isProviderSpecific && trimmed.includes('...'))) {
     return true;
   }

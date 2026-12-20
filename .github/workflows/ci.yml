@@ -39,3 +39,6 @@ jobs:
 
       - name: Self-scan
         run: node dist/bin.js scan .
+
+      - name: Self-scan (all files)
+        run: node dist/bin.js scan . --all-files

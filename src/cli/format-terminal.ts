@@ -3,6 +3,7 @@ import {
   SEVERITY_RANK,
   type EnvDriftReport,
   type Finding,
+  type FixActionKind,
   type FixResult,
   type HardenResult,
   type HookResult,
@@ -49,16 +50,58 @@ function compareFindings(a: Finding, b: Finding): number {
   return a.ruleId.localeCompare(b.ruleId);
 }
 
+function formatWarningBadge(code: ScanWarning['code'], palette: Palette): string {
+  switch (code) {
+    case 'GIT_ERROR':
+      return palette.bold(palette.red(`[${code}]`));
+    case 'COMMENTS_STRIPPED':
+      return palette.yellow(`[${code}]`);
+    default:
+      return palette.dim(`[${code}]`);
+  }
+}
+
 function formatWarnings(warnings: readonly ScanWarning[], palette: Palette): string[] {
   if (warnings.length === 0) {
     return [];
   }
-  const lines: string[] = ['', palette.yellow(`Warnings (${warnings.length}):`)];
+  const hasGitError = warnings.some((w) => w.code === 'GIT_ERROR');
+  const header = hasGitError
+    ? palette.bold(palette.red(`Warnings (${warnings.length}):`))
+    : palette.yellow(`Warnings (${warnings.length}):`);
+  const lines: string[] = ['', header];
   for (const warning of warnings) {
     const filePart = warning.file ? `${warning.file}: ` : '';
-    lines.push(`  ${palette.dim(`[${warning.code}]`)} ${filePart}${warning.message}`);
+    lines.push(`  ${formatWarningBadge(warning.code, palette)} ${filePart}${warning.message}`);
   }
   return lines;
+}
+
+function selectScanWarnings(warnings: readonly ScanWarning[], quiet: boolean): readonly ScanWarning[] {
+  if (!quiet) {
+    return warnings;
+  }
+  // Never bury a GIT_ERROR warning quietly.
+  return warnings.filter((warning) => warning.code === 'GIT_ERROR');
+}
+
+function formatFixKindLabel(kind: FixActionKind): string {
+  switch (kind) {
+    case 'claude-allowlist-remove':
+      return 'allowlist-remove';
+    case 'claude-allowlist-parameterize':
+      return 'allowlist-parameterize';
+    case 'mcp-env-parameterize':
+      return 'mcp-env';
+    case 'mcp-arg-parameterize':
+      return 'mcp-arg';
+    case 'mcp-header-parameterize':
+      return 'mcp-header';
+    case 'mcp-url-parameterize':
+      return 'mcp-url';
+    case 'gitignore-add':
+      return 'gitignore';
+  }
 }
 
 function formatEnvDrift(drift: EnvDriftReport, palette: Palette): string[] {
@@ -113,8 +156,9 @@ export function formatScanTerminal(
     if (!quiet && result.envDrift) {
       lines.push(...formatEnvDrift(result.envDrift, palette));
     }
-    if (!quiet && result.warnings.length > 0) {
-      lines.push(...formatWarnings(result.warnings, palette));
+    const visibleWarnings = selectScanWarnings(result.warnings, quiet);
+    if (visibleWarnings.length > 0) {
+      lines.push(...formatWarnings(visibleWarnings, palette));
     }
     return `${lines.join('\n')}\n`;
   }
@@ -182,8 +226,9 @@ export function formatScanTerminal(
     lines.push(...formatEnvDrift(result.envDrift, palette));
   }
 
-  if (!quiet && result.warnings.length > 0) {
-    lines.push(...formatWarnings(result.warnings, palette));
+  const visibleWarnings = selectScanWarnings(result.warnings, quiet);
+  if (visibleWarnings.length > 0) {
+    lines.push(...formatWarnings(visibleWarnings, palette));
   }
 
   const { total, bySeverity, filesScanned, durationMs, autoFixableCount } = result.summary;
@@ -234,7 +279,8 @@ export function formatFixTerminal(
     const statusBadge = action.applied
       ? palette.green('[APPLIED]')
       : palette.yellow('[PLANNED]');
-    lines.push(`${statusBadge} ${palette.bold(action.file)} ${palette.cyan(action.ruleId)} — ${action.description}`);
+    const kindTag = palette.dim(`(${formatFixKindLabel(action.kind)})`);
+    lines.push(`${statusBadge} ${palette.bold(action.file)} ${palette.cyan(action.ruleId)} ${kindTag} — ${action.description}`);
     if (action.beforeMasked) {
       lines.push(`  ${palette.dim('Before:')} ${palette.red(action.beforeMasked)}`);
     }
@@ -242,7 +288,7 @@ export function formatFixTerminal(
       lines.push(`  ${palette.dim('After:')}  ${palette.green(action.afterMasked)}`);
     }
     if (action.backupPath) {
-      lines.push(`  ${palette.dim('Backup:')} ${action.backupPath}`);
+      lines.push(`  ${palette.dim('Backup:')} ${palette.cyan(action.backupPath)}`);
     }
   }
 
@@ -268,6 +314,13 @@ export function formatFixTerminal(
         `Applied ${applied} of ${planned} ${pluralize(planned, 'fix', 'fixes')}${backupNote}.`,
       ),
     );
+    if (backupsCreated > 0) {
+      lines.push(
+        palette.dim(
+          'Backups are stored outside the working tree (.git/agent-guard-backups/ or ~/.agent-guard/backups/) so raw secrets cannot be committed.',
+        ),
+      );
+    }
   }
 
   if (result.skippedFindings > 0) {

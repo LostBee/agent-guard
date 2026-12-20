@@ -20,19 +20,21 @@ npm test
 - `npm run build`: Compiles `src/` to `dist/` using ESM (`NodeNext`). All relative imports in `src/` must use `.js` extensions.
 - `npm test`: Compiles and runs the `node:test` suite in `dist-test/test`.
 
-Before opening a pull request, run the self-scan to confirm zero false positives on the repo itself:
+Before opening a pull request, run the full-repo self-scan to confirm zero false positives across the repository (including docs and tests):
 
 ```sh
-node dist/bin.js scan .
+node dist/bin.js scan . --all-files
 ```
 
 ## Non-Negotiable Constraints
 
 1. **Zero runtime dependencies:** Do not add packages to `"dependencies"` in `package.json`. Only TypeScript and Node type definitions belong in `"devDependencies"`.
 2. **Offline only:** Do not import `http`, `https`, `net`, `tls`, `dns`, `dgram`, or call `fetch` anywhere in `src/`.
-3. **Never emit raw secrets:** Raw matches must stay internal to `src/detectors/`. Findings, terminal output, JSON, SARIF, and errors may only contain masked values.
-4. **No shell interpolation:** Invoke `git` using `execFileSync('git', args, ...)` rather than `execSync`.
-5. **Cross-platform parity:** Use `node:path` for OS paths, normalize display/SARIF paths to POSIX `/`, handle UTF-8 BOM and `CRLF`/`LF` line endings, and catch permission errors cleanly.
+3. **Never emit raw secrets:** Raw matches must stay internal to `src/detectors/`. Findings, terminal output, JSON, SARIF, and errors may only contain bounded masked values produced by `maskSecret`.
+4. **Secret-free, line-independent fingerprints:** `computeFindingId` must hash only `ruleId`, `displayPath`, a structural anchor, and `occurrenceIndex`—never raw secret values or line numbers.
+5. **Out-of-tree backups:** Remediation code must write backups via `createBackup` outside the working tree (`.git/agent-guard-backups/` inside git repos, `~/.agent-guard/backups/` with `0o700`/`0o600` POSIX permissions otherwise), never as in-tree `.bak` files.
+6. **No shell interpolation:** Invoke `git` using `execFileSync('git', args, ...)` rather than `execSync`.
+7. **Cross-platform parity:** Use `node:path` for OS paths, normalize display/SARIF paths to POSIX `/`, handle UTF-8 BOM and `CRLF`/`LF` line endings, and catch permission errors cleanly.
 
 ## Authoring Detection Rules
 

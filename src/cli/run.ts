@@ -114,6 +114,7 @@ export async function runCli(argv: string[], io?: CliIO): Promise<number> {
         targetPath,
         global: command.global,
         staged: command.staged,
+        allFiles: command.allFiles,
         shellHistory: command.shellHistory,
         gitHistory: command.gitHistory,
         maxCommits: command.maxCommits,
@@ -147,6 +148,7 @@ export async function runCli(argv: string[], io?: CliIO): Promise<number> {
           targetPath,
           dryRun: true,
           noBackup: command.noBackup,
+          parameterizeAllowlist: command.parameterizeAllowlist,
           global: command.global,
           env,
         });
@@ -160,6 +162,7 @@ export async function runCli(argv: string[], io?: CliIO): Promise<number> {
           dryRun: false,
           yes: true,
           noBackup: command.noBackup,
+          parameterizeAllowlist: command.parameterizeAllowlist,
           global: command.global,
           env,
         });
@@ -171,6 +174,7 @@ export async function runCli(argv: string[], io?: CliIO): Promise<number> {
         targetPath,
         dryRun: true,
         noBackup: command.noBackup,
+        parameterizeAllowlist: command.parameterizeAllowlist,
         global: command.global,
         env,
       });
@@ -207,6 +211,7 @@ export async function runCli(argv: string[], io?: CliIO): Promise<number> {
         dryRun: false,
         yes: true,
         noBackup: command.noBackup,
+        parameterizeAllowlist: command.parameterizeAllowlist,
         global: command.global,
         env,
       });
@@ -219,6 +224,7 @@ export async function runCli(argv: string[], io?: CliIO): Promise<number> {
         targetPath,
         dryRun: command.dryRun,
         tools: command.tools,
+        strict: command.strict,
       });
       stdout.write(command.json ? formatJson(result) : formatHardenTerminal(result, { color }));
       return 0;

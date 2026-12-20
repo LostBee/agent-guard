@@ -266,4 +266,46 @@ describe('CLI fix, harden, and hook subcommands', () => {
       repo.cleanup();
     }
   });
+
+  it('supports --all-files, --parameterize-allowlist, and --strict CLI flags', async () => {
+    const tmp = createTempDir();
+    try {
+      const key = SYNTHETIC.openRouterKey();
+      const claudeKey = SYNTHETIC.anthropicKey();
+      tmp.write('src/secret.ts', `export const k = "${key}";\n`);
+      const settingsFile = tmp.write(
+        '.claude/settings.local.json',
+        JSON.stringify({
+          permissions: {
+            allow: [`Bash(ANTHROPIC_API_KEY=${claudeKey} npm run start)`],
+          },
+        }),
+      );
+
+      const capAll = createCapturedIO(tmp.dir);
+      const codeAll = await runCli(['scan', tmp.dir, '--all-files', '--json'], capAll.io);
+      assert.equal(codeAll, 1);
+      const parsed = JSON.parse(capAll.stdout()) as ScanResult;
+      assert.ok(parsed.findings.some((f) => f.file === 'src/secret.ts' && f.ruleId === 'AG-SEC-022'));
+      assert.ok(!capAll.stdout().includes(key));
+
+      const capFix = createCapturedIO(tmp.dir);
+      const codeFix = await runCli(['fix', tmp.dir, '--yes', '--parameterize-allowlist'], capFix.io);
+      assert.equal(codeFix, 0);
+      const updatedSettings = readFileSync(settingsFile, 'utf8');
+      assert.ok(updatedSettings.includes('$ANTHROPIC_API_KEY'));
+      assert.ok(!updatedSettings.includes(claudeKey));
+
+      const capHarden = createCapturedIO(tmp.dir);
+      const codeHarden = await runCli(['harden', tmp.dir, '--strict', '--tools', 'claude'], capHarden.io);
+      assert.equal(codeHarden, 0);
+      const hardened = JSON.parse(
+        readFileSync(`${tmp.dir}/.claude/settings.json`, 'utf8'),
+      ) as { permissions: { deny: string[] } };
+      assert.ok(hardened.permissions.deny.includes('Bash(env)'));
+      assert.ok(hardened.permissions.deny.some((r) => r.startsWith('Bash(printenv')));
+    } finally {
+      tmp.cleanup();
+    }
+  });
 });

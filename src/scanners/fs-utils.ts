@@ -9,6 +9,15 @@ export interface SafeReadTailResult extends SafeReadResult {
   truncated?: boolean;
 }
 
+export function createOccurrenceCounter(): (key: string) => number {
+  const counts = new Map<string, number>();
+  return (key: string): number => {
+    const idx = counts.get(key) ?? 0;
+    counts.set(key, idx + 1);
+    return idx;
+  };
+}
+
 export function isBinaryBuffer(buf: Buffer): boolean {
   const checkLen = Math.min(buf.length, BINARY_CHECK_BYTES);
   for (let i = 0; i < checkLen; i++) {

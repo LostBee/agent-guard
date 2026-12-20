@@ -15,6 +15,7 @@ export type Confidence = 'high' | 'medium';
 
 export type SourceKind =
   | 'claude-settings'
+  | 'claude-desktop-config'
   | 'cursor-config'
   | 'codex-config'
   | 'windsurf-config'
@@ -92,7 +93,9 @@ export type WarningCode =
   | 'FILE_TOO_LARGE'
   | 'BINARY_SKIPPED'
   | 'INVALID_JSON'
+  | 'COMMENTS_STRIPPED'
   | 'GIT_UNAVAILABLE'
+  | 'GIT_ERROR'
   | 'NOT_GIT_REPO'
   | 'PATH_NOT_FOUND'
   | 'READ_ERROR';
@@ -127,6 +130,8 @@ export interface ScanOptions {
   maxCommits?: number;        // Default: 50
   maxFileSizeBytes?: number;  // Default: 1_048_576 (1 MiB)
   failOn?: Severity;          // Default: 'low'
+  allFiles?: boolean;
+  ignoreConfigPath?: string;
   homeDir?: string;           // Optional override for tests
   env?: Record<string, string | undefined>;
 }
@@ -163,6 +168,8 @@ export interface FixOptions {
   dryRun?: boolean;
   yes?: boolean;
   noBackup?: boolean;
+  parameterizeAllowlist?: boolean;
+  backupDir?: string;
   global?: boolean;
   homeDir?: string;
   env?: Record<string, string | undefined>;
@@ -173,6 +180,8 @@ export type FixActionKind =
   | 'claude-allowlist-remove'
   | 'mcp-env-parameterize'
   | 'mcp-arg-parameterize'
+  | 'mcp-header-parameterize'
+  | 'mcp-url-parameterize'
   | 'gitignore-add';
 
 export interface FixAction {
@@ -206,6 +215,7 @@ export interface HardenOptions {
   targetPath: string;
   dryRun?: boolean;
   tools?: HardenTool[];
+  strict?: boolean;
 }
 
 export interface HardenAction {
@@ -266,6 +276,12 @@ export interface SafeReadResult {
   eol?: '\r\n' | '\n';
   hadBom?: boolean;
   warning?: ScanWarning;
+}
+
+export interface AgentGuardConfig {
+  ignoreIds?: string[];
+  ignorePaths?: string[];
+  ignoreRules?: string[];
 }
 
 export interface CliIO {

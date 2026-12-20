@@ -1,12 +1,22 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { resolveGitHooksDir } from '../scanners/index.js';
+import {
+  isBinaryBuffer,
+  resolveGitDir,
+  resolveGitHooksDir,
+  resolveGitRoot,
+} from '../scanners/index.js';
 import {
   VERSION,
   type HookOptions,
   type HookResult,
 } from '../types.js';
-import { createBackup, stripUtf8Bom, writeTextFileAtomic } from './backup.js';
+import {
+  createBackup,
+  stripUtf8Bom,
+  writeTextFileAtomic,
+  type CreateBackupOptions,
+} from './backup.js';
 
 export const HOOK_MARKER_START = '# >>> agent-guard pre-commit >>>';
 export const HOOK_MARKER_END = '# <<< agent-guard pre-commit <<<';
@@ -14,9 +24,9 @@ export const HOOK_MARKER_END = '# <<< agent-guard pre-commit <<<';
 export const HOOK_BLOCK = [
   HOOK_MARKER_START,
   'if command -v agent-guard >/dev/null 2>&1; then',
-  '  agent-guard scan --staged',
+  '  agent-guard scan --staged || exit $?',
   'elif command -v npx >/dev/null 2>&1; then',
-  '  npx --no-install agent-guard scan --staged',
+  '  npx --no-install agent-guard scan --staged || exit $?',
   'else',
   '  echo "agent-guard: command not found in PATH; install agent-guard or run \'npm i -g agent-guard\'" >&2',
   '  exit 1',
@@ -30,16 +40,6 @@ const POSIX_SHEBANG_RE =
   /^#!\s*(?:\/bin\/sh|\/usr\/bin\/env\s+sh|\/bin\/bash|\/usr\/bin\/env\s+bash)(?:\s|$)/;
 
 const HUSKY_MARKER_RE = /(?:husky\.sh\b|_\/husky\b|husky\s+run\b|"\$\(dirname\s+(?:--\s+)?"\$0"\)\/_\/h")/i;
-
-function isBinaryBuffer(buf: Buffer): boolean {
-  const sampleLen = Math.min(buf.length, 8192);
-  for (let i = 0; i < sampleLen; i += 1) {
-    if (buf[i] === 0) {
-      return true;
-    }
-  }
-  return false;
-}
 
 function ensureExecutable(filePath: string): void {
   try {
@@ -124,6 +124,27 @@ function hasInstalledMarkers(content: string): boolean {
   return content.includes(HOOK_MARKER_START) && content.includes(HOOK_MARKER_END);
 }
 
+/**
+ * Insert `HOOK_BLOCK` immediately after line 1 (the shebang line) so an
+ * existing hook that ends with `exit 0` cannot bypass `agent-guard`.
+ */
+function insertHookAfterShebang(content: string): string {
+  const normalized = content.replace(/\r\n/g, '\n');
+  const firstNewline = normalized.indexOf('\n');
+  const shebang = firstNewline === -1 ? normalized : normalized.slice(0, firstNewline);
+  const body =
+    firstNewline === -1
+      ? ''
+      : normalized
+          .slice(firstNewline + 1)
+          .replace(/^\n+/, '')
+          .replace(/\n+$/, '');
+
+  return body.length > 0
+    ? `${shebang}\n\n${HOOK_BLOCK}\n\n${body}\n`
+    : `${shebang}\n\n${HOOK_BLOCK}\n`;
+}
+
 function removeMarkerBlock(content: string): { removed: boolean; remaining: string } {
   const lines = content.split(/\r?\n/);
   const startIdx = lines.findIndex((line) => line.trim() === HOOK_MARKER_START);
@@ -153,9 +174,14 @@ function removeMarkerBlock(content: string): { removed: boolean; remaining: stri
     after.shift();
   }
 
+  const isOnlyShebangBefore =
+    before.length === 1 && (before[0] ?? '').trim().startsWith('#!');
+
   const combined =
     before.length > 0 && after.length > 0
-      ? [...before, '', ...after]
+      ? isOnlyShebangBefore
+        ? [...before, ...after]
+        : [...before, '', ...after]
       : [...before, ...after];
 
   return { removed: true, remaining: combined.join('\n') };
@@ -313,10 +339,18 @@ export async function manageHook(options: HookOptions): Promise<HookResult> {
     };
   }
 
+  const gitDir = resolveGitDir(targetPath);
+  const repoRoot = resolveGitRoot(targetPath);
+  const backupOptions: CreateBackupOptions = {
+    rootPath: targetPath,
+    repoRoot,
+    gitDir,
+    ...(gitDir ? { backupDir: path.join(gitDir, 'agent-guard-backups') } : {}),
+  };
+
   if (!isBinary && isChainablePosixShellHook(content)) {
-    const backupPath = createBackup(hookPath);
-    const trimmed = content.replace(/\r\n/g, '\n').replace(/\n+$/, '');
-    const chainedContent = `${trimmed}\n\n${HOOK_BLOCK}\n`;
+    const backupPath = createBackup(hookPath, backupOptions);
+    const chainedContent = insertHookAfterShebang(content);
     writeTextFileAtomic(hookPath, chainedContent, '\n');
     ensureExecutable(hookPath);
 
@@ -340,11 +374,11 @@ export async function manageHook(options: HookOptions): Promise<HookResult> {
       status: 'conflict',
       hookPath,
       message:
-        'Existing pre-commit hook cannot be safely chained (non-shell, Husky, binary, or uses exec). Use --force to replace (a .bak backup will be created), or add "agent-guard scan --staged" manually to your existing hook.',
+        'Existing pre-commit hook cannot be safely chained (non-shell, Husky, binary, or uses exec). Use --force to replace (a backup will be created inside .git/agent-guard-backups/), or add "agent-guard scan --staged" manually to your existing hook.',
     };
   }
 
-  const backupPath = createBackup(hookPath);
+  const backupPath = createBackup(hookPath, backupOptions);
   writeTextFileAtomic(hookPath, FRESH_HOOK_CONTENT, '\n');
   ensureExecutable(hookPath);
 

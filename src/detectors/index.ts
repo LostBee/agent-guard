@@ -47,6 +47,90 @@ const FISH_SET_SECRET_RE =
 const CURL_BASIC_USER_RE =
   /(?:^|[\s(\[;,])(?:-u|--user)(?:=|\s+)(?:\\?["'])?([^:\s"'`\\]+):([^\s"'`\\)\]}]+)(?:\\?["'])?/gi;
 
+// Canonical secret value extraction patterns for remediation & post-processing
+const EXTRACT_AUTH_HEADER_RE =
+  /^((?:Proxy-)?Authorization\s*:\s*)(['"]?)(?:Bearer|Basic|Token)\s+(.+?)(\2)$/i;
+const EXTRACT_BEARER_PREFIX_RE = /^((?:Bearer|Basic|Token)\s+)(.+)$/i;
+const EXTRACT_HEADER_FLAG_RE =
+  /^(?:(?:-H|--header)(?:=|\s+))(['"]?)\s*([A-Za-z0-9-]+)\s*:\s*(?:(?:Bearer|Basic|Token)\s+)?(.+?)\s*(\1)$/i;
+const EXTRACT_CLI_FLAG_RE =
+  /^(--?(?:token|api-key|apikey|password|passwd|secret|auth-token|access-token)(?:=|\s+))(['"]?)(.+?)(\2)$/i;
+const EXTRACT_ASSIGNMENT_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*([:=])\s*(['"]?)(.+?)(\3)$/;
+const EXTRACT_HEADER_VALUE_RE =
+  /^([A-Za-z0-9-]+)\s*:\s*(?:(?:Bearer|Basic|Token)\s+)?(['"]?)(.+?)(\2)$/i;
+
+/**
+ * Unwraps common wrapper formats (`Authorization:` / `Proxy-Authorization:` headers,
+ * `-H "Header: ..."`, CLI flags, `KEY=value` / `KEY: value` assignments, or `Header: value`
+ * strings) from a detection's `rawMatch` so remediators replace only the credential token.
+ */
+export function extractSecretValueFromMatch(detection: RawDetection): {
+  rawValue: string;
+  derivedEnvVar?: string;
+} {
+  const raw = detection.rawMatch;
+
+  const authMatch = EXTRACT_AUTH_HEADER_RE.exec(raw);
+  if (authMatch !== null && authMatch[3] !== undefined && authMatch[3].trim().length > 0) {
+    return { rawValue: authMatch[3].trim() };
+  }
+
+  const bearerMatch = EXTRACT_BEARER_PREFIX_RE.exec(raw);
+  if (bearerMatch !== null && bearerMatch[2] !== undefined && bearerMatch[2].trim().length > 0) {
+    return { rawValue: bearerMatch[2].trim() };
+  }
+
+  const headerFlagMatch = EXTRACT_HEADER_FLAG_RE.exec(raw);
+  if (headerFlagMatch !== null && headerFlagMatch[3] !== undefined) {
+    const value = headerFlagMatch[3].trim();
+    if (value.length > 0) {
+      const headerName = headerFlagMatch[2]?.trim();
+      return headerName !== undefined && headerName.length > 0
+        ? { rawValue: value, derivedEnvVar: headerName }
+        : { rawValue: value };
+    }
+  }
+
+  const cliFlagMatch = EXTRACT_CLI_FLAG_RE.exec(raw);
+  if (cliFlagMatch !== null && cliFlagMatch[3] !== undefined) {
+    const value = cliFlagMatch[3].trim();
+    if (value.length > 0) {
+      const flagPart = cliFlagMatch[1] ?? '';
+      const flagName = flagPart.replace(/^-+/, '').replace(/[=\s]+$/, '');
+      return flagName.length > 0
+        ? { rawValue: value, derivedEnvVar: flagName }
+        : { rawValue: value };
+    }
+  }
+
+  const assignMatch = EXTRACT_ASSIGNMENT_RE.exec(raw);
+  if (assignMatch !== null && assignMatch[1] !== undefined && assignMatch[4] !== undefined) {
+    const sep = assignMatch[2];
+    const value = assignMatch[4];
+    if (!(sep === ':' && value.startsWith('//')) && value.length > 0) {
+      return {
+        rawValue: value,
+        derivedEnvVar: assignMatch[1],
+      };
+    }
+  }
+
+  if (!raw.includes('://')) {
+    const headerValMatch = EXTRACT_HEADER_VALUE_RE.exec(raw);
+    if (headerValMatch !== null && headerValMatch[3] !== undefined) {
+      const value = headerValMatch[3].trim();
+      if (value.length > 0) {
+        const headerName = headerValMatch[1]?.trim();
+        return headerName !== undefined && headerName.length > 0
+          ? { rawValue: value, derivedEnvVar: headerName }
+          : { rawValue: value };
+      }
+    }
+  }
+
+  return { rawValue: raw };
+}
+
 function spansOverlap(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
   return aStart < bEnd && bStart < aEnd;
 }
@@ -133,7 +217,7 @@ function collectLineCandidates(line: string, context: DetectContext): CandidateD
     for (const match of matches) {
       const severity = match.severity ?? rule.definition.defaultSeverity;
       const confidence: Confidence =
-        match.confidence ?? (rule.isProviderSpecific ? 'high' : 'high');
+        match.confidence ?? (rule.isProviderSpecific ? 'high' : 'medium');
       const maskedMatch = maskSecret(match.rawMatch);
       candidates.push({
         rule,

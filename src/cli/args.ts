@@ -13,6 +13,7 @@ export interface ScanCommand {
   targetPath: string;
   global: boolean;
   staged: boolean;
+  allFiles: boolean;
   shellHistory: boolean;
   gitHistory: boolean;
   maxCommits: number;
@@ -29,6 +30,7 @@ export interface FixCommand {
   dryRun: boolean;
   yes: boolean;
   noBackup: boolean;
+  parameterizeAllowlist: boolean;
   global: boolean;
   json: boolean;
   noColor: boolean;
@@ -39,6 +41,7 @@ export interface HardenCommand {
   targetPath: string;
   dryRun: boolean;
   tools?: HardenTool[];
+  strict: boolean;
   json: boolean;
   noColor: boolean;
 }
@@ -94,27 +97,29 @@ export function getHelpText(): string {
     '  agent-guard --help | --version',
     '',
     'Commands:',
-    '  scan     Audit AI agent configs, .env files, git history, and shell history for leaked secrets',
-    '  fix      Surgically parameterize/redact leaked secrets in .claude/settings*.json & mcp.json',
+    '  scan     Audit AI agent configs & .env files by default (pass --all-files for full repo; --staged audits all staged files)',
+    '  fix      Surgically remove or parameterize leaked secrets in .claude/settings*.json & MCP configs',
     '  harden   Idempotently add .claude/settings.json deny rules, .cursorignore, .codeiumignore, .gitignore',
     '  hook     Manage git pre-commit hook running `agent-guard scan --staged`',
     '',
     'Scan Options:',
-    '  -g, --global              Also scan global user configs (~/.claude, ~/.cursor, ~/.codex, ~/.windsurf)',
-    '  --staged                  Scan only git staged files (for pre-commit hooks)',
+    '  -g, --global              Also scan global user configs (~/.claude, ~/.cursor, ~/.codex, ~/.windsurf, Claude Desktop)',
+    '  --staged                  Scan all git staged files (for pre-commit hooks)',
+    '  --all-files               Scan all non-binary repository files instead of only AI agent configs & .env files',
     '  --shell-history           Also scan bash, zsh, fish, and PowerShell PSReadLine history',
     '  --git-history             Also scan recent git commits touching AI config & .env files',
     '  --max-commits <n>         Max commits for --git-history (default: 50)',
     '  --json                    Output structured JSON',
     '  --sarif                   Output SARIF 2.1.0 JSON (GitHub Code Scanning compatible)',
     '  --fail-on <severity>      Exit 1 if findings >= severity: critical|high|medium|low (default: low)',
-    '  -q, --quiet               Minimal output (omit banner and tips)',
+    '  -q, --quiet               Minimal output (omit banner and tips; critical GIT_ERROR warnings are still shown)',
     '  --no-color                Disable ANSI colors (also honors NO_COLOR=1)',
     '',
     'Fix Options:',
     '  --dry-run                 Preview planned fixes without modifying files',
     '  -y, --yes                 Apply fixes without interactive confirmation',
-    '  --no-backup               Skip creating .bak backup files before editing',
+    '  --no-backup               Skip saving backups (default saves outside working tree in .git/agent-guard-backups/ or ~/.agent-guard/backups/)',
+    '  --parameterize-allowlist  Parameterize leaked Claude allowlist entries with $ENV_VAR instead of removing them',
     '  -g, --global              Also remediate global user configs',
     '  --json                    Output structured JSON',
     '  --no-color                Disable ANSI colors',
@@ -122,13 +127,18 @@ export function getHelpText(): string {
     'Harden Options:',
     '  --dry-run                 Preview planned hardening edits without modifying files',
     '  --tools <list>            Comma-separated tools: claude,cursor,windsurf,codex',
+    '  --strict                  Also deny broad shell env inspection (Bash(env), Bash(printenv*), Bash(export -p*))',
     '  --json                    Output structured JSON',
     '  --no-color                Disable ANSI colors',
     '',
     'Hook Options:',
-    '  --force                   Overwrite an unknown existing pre-commit hook (creates .bak backup)',
+    '  --force                   Overwrite an unknown existing pre-commit hook (creates backup in .git/agent-guard-backups/)',
     '  --json                    Output structured JSON',
     '  --no-color                Disable ANSI colors',
+    '',
+    'Configuration:',
+    '  .agent-guard.json         Optional repo-root config with ignoreIds, ignorePaths, and ignoreRules',
+    '                            for suppressing false positives (especially in strict JSON files).',
     '',
   ].join('\n');
 }
@@ -169,6 +179,7 @@ function parseScanArgs(rest: readonly string[]): ParseResult {
     targetPath: '.',
     global: false,
     staged: false,
+    allFiles: false,
     shellHistory: false,
     gitHistory: false,
     maxCommits: 50,
@@ -212,6 +223,12 @@ function parseScanArgs(rest: readonly string[]): ParseResult {
             return { ok: false, error: `Option ${flag} does not accept a value.` };
           }
           cmd.staged = true;
+          break;
+        case '--all-files':
+          if (inlineValue !== undefined) {
+            return { ok: false, error: `Option ${flag} does not accept a value.` };
+          }
+          cmd.allFiles = true;
           break;
         case '--shell-history':
           if (inlineValue !== undefined) {
@@ -315,6 +332,7 @@ function parseFixArgs(rest: readonly string[]): ParseResult {
     dryRun: false,
     yes: false,
     noBackup: false,
+    parameterizeAllowlist: false,
     global: false,
     json: false,
     noColor: false,
@@ -360,6 +378,12 @@ function parseFixArgs(rest: readonly string[]): ParseResult {
           }
           cmd.noBackup = true;
           break;
+        case '--parameterize-allowlist':
+          if (inlineValue !== undefined) {
+            return { ok: false, error: `Option ${flag} does not accept a value.` };
+          }
+          cmd.parameterizeAllowlist = true;
+          break;
         case '-g':
         case '--global':
           if (inlineValue !== undefined) {
@@ -400,6 +424,7 @@ function parseHardenArgs(rest: readonly string[]): ParseResult {
     kind: 'harden',
     targetPath: '.',
     dryRun: false,
+    strict: false,
     json: false,
     noColor: false,
   };
@@ -463,6 +488,12 @@ function parseHardenArgs(rest: readonly string[]): ParseResult {
           cmd.tools = uniqueTools;
           break;
         }
+        case '--strict':
+          if (inlineValue !== undefined) {
+            return { ok: false, error: `Option ${flag} does not accept a value.` };
+          }
+          cmd.strict = true;
+          break;
         case '--json':
           if (inlineValue !== undefined) {
             return { ok: false, error: `Option ${flag} does not accept a value.` };

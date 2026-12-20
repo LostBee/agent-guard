@@ -4,12 +4,15 @@ import * as path from 'node:path';
 import {
   detectSecretsInCommand,
   detectSecretsInText,
+  extractSecretValueFromMatch,
   maskSecret,
 } from '../detectors/index.js';
 import {
   discoverGlobalTargets,
   discoverLocalTargets,
   parseJsonc,
+  resolveGitDir,
+  resolveGitRoot,
   safeReadTextFile,
 } from '../scanners/index.js';
 import type {
@@ -22,6 +25,7 @@ import type {
 import {
   createBackup,
   detectEol,
+  detectJsonIndent,
   formatDisplayPath,
   hasJsonComments,
   isPlainObject,
@@ -51,14 +55,6 @@ interface TargetCandidate {
 }
 
 const PEM_HEADER_RE = /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----/;
-
-const AUTH_HEADER_RE = /^((?:Proxy-)?Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)(.+)$/i;
-const BEARER_PREFIX_RE = /^((?:Bearer|Basic|Token)\s+)(.+)$/i;
-const CLI_FLAG_RE =
-  /^(--?(?:token|api-key|apikey|password|passwd|secret|auth-token|access-token)(?:=|\s+))(['"]?)(.+?)(\2)$/i;
-const HEADER_FLAG_RE =
-  /^(-H\s+['"]?([A-Za-z0-9-]+)\s*:\s*(?:(?:Bearer|Basic|Token)\s+)?)(.+?)(['"]?)$/i;
-const ASSIGNMENT_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*([:=])\s*(['"]?)(.+?)(\3)$/;
 
 function canonicalPathKey(filePath: string): string {
   const resolved = path.resolve(filePath);
@@ -120,56 +116,6 @@ function collectClaudeTargets(rootPath: string, options: FixOptions): TargetCand
   }
 
   return targets;
-}
-
-/**
- * Unwrap prefix structures that generic detectors (`AG-SEC-019`, `AG-SEC-020`,
- * `AG-SEC-021`, `AG-SEC-004`, `AG-SEC-015`) may include in `rawMatch`, so only
- * the actual credential token is replaced/masked.
- */
-function extractSecretValueFromMatch(detection: RawDetection): {
-  rawValue: string;
-  derivedEnvVar?: string;
-} {
-  const raw = detection.rawMatch;
-
-  const authMatch = AUTH_HEADER_RE.exec(raw);
-  if (authMatch && authMatch[2]) {
-    return { rawValue: authMatch[2].trim() };
-  }
-
-  const bearerMatch = BEARER_PREFIX_RE.exec(raw);
-  if (bearerMatch && bearerMatch[2]) {
-    return { rawValue: bearerMatch[2].trim() };
-  }
-
-  const headerFlagMatch = HEADER_FLAG_RE.exec(raw);
-  if (headerFlagMatch && headerFlagMatch[3]) {
-    return {
-      rawValue: headerFlagMatch[3].trim(),
-      derivedEnvVar: headerFlagMatch[2],
-    };
-  }
-
-  const cliFlagMatch = CLI_FLAG_RE.exec(raw);
-  if (cliFlagMatch && cliFlagMatch[3]) {
-    const flagPart = cliFlagMatch[1] ?? '';
-    const flagName = flagPart.replace(/^-+/, '').replace(/[=\s]+$/, '');
-    return {
-      rawValue: cliFlagMatch[3],
-      derivedEnvVar: flagName,
-    };
-  }
-
-  const assignMatch = ASSIGNMENT_RE.exec(raw);
-  if (assignMatch && assignMatch[1] && assignMatch[4]) {
-    return {
-      rawValue: assignMatch[4],
-      derivedEnvVar: assignMatch[1],
-    };
-  }
-
-  return { rawValue: raw };
 }
 
 function detectionPriority(detection: RawDetection): number {
@@ -416,7 +362,10 @@ export function fixClaudeConfigs(rootPath: string, options: FixOptions): FixModu
   const backupPaths: string[] = [];
   const dryRun = Boolean(options.dryRun);
   const noBackup = Boolean(options.noBackup);
+  const parameterizeAllowlist = Boolean(options.parameterizeAllowlist);
 
+  const repoRoot = resolveGitRoot(rootPath);
+  const gitDir = resolveGitDir(rootPath);
   const targets = collectClaudeTargets(rootPath, options);
 
   for (const target of targets) {
@@ -484,7 +433,7 @@ export function fixClaudeConfigs(rootPath: string, options: FixOptions): FixModu
       const isMultiline = entry.includes('\n') || entry.includes('\r');
       const unparameterizable = hasPem || isMultiline || spans.length === 0;
 
-      if (!unparameterizable) {
+      if (parameterizeAllowlist && !unparameterizable) {
         const parameterized = parameterizeEntry(entry, spans);
         const residual = detectAllSecretsInEntry(parameterized, context);
         const stillHasRaw = containsAnyRawSecret(parameterized, spans);
@@ -507,15 +456,24 @@ export function fixClaudeConfigs(rootPath: string, options: FixOptions): FixModu
         }
       }
 
-      // Remove entry if it contains PEM key or cannot be safely parameterized.
+      // Default (safe): remove the allowlist entry instead of turning a one-off
+      // secret command into a reusable pre-approval. Also removes PEM / multiline /
+      // unparameterizable entries even when --parameterize-allowlist is enabled.
       modified = true;
+      let description: string;
+      if (hasPem) {
+        description = `Remove permissions.allow[${idx}] containing embedded private key`;
+      } else if (parameterizeAllowlist) {
+        description = `Remove unparameterizable secret entry permissions.allow[${idx}]`;
+      } else {
+        description = `Remove permissions.allow[${idx}] containing hardcoded secret`;
+      }
+
       fileActions.push({
         file: target.displayPath,
         absolutePath: target.absolutePath,
         kind: 'claude-allowlist-remove',
-        description: hasPem
-          ? `Remove permissions.allow[${idx}] containing embedded private key`
-          : `Remove unparameterizable secret entry permissions.allow[${idx}]`,
+        description,
         beforeMasked,
         afterMasked: '(removed)',
         applied: !dryRun,
@@ -544,7 +502,7 @@ export function fixClaudeConfigs(rootPath: string, options: FixOptions): FixModu
 
     if (commentsPresent) {
       warnings.push({
-        code: 'INVALID_JSON',
+        code: 'COMMENTS_STRIPPED',
         file: target.displayPath,
         message: `JSONC comments in ${target.displayPath} were stripped when writing remediated JSON.`,
       });
@@ -553,13 +511,20 @@ export function fixClaudeConfigs(rootPath: string, options: FixOptions): FixModu
     let backupPath: string | undefined;
     if (!dryRun) {
       if (!noBackup) {
-        backupPath = createBackup(target.absolutePath);
+        backupPath = createBackup(target.absolutePath, {
+          rootPath,
+          repoRoot,
+          gitDir,
+          backupDir: options.backupDir,
+          homeDir: options.homeDir,
+        });
         if (backupPath) {
           backupPaths.push(backupPath);
         }
       }
       const eol = read.eol ?? detectEol(read.content);
-      const serialized = `${JSON.stringify(parsed.value, null, 2)}\n`;
+      const indent = detectJsonIndent(read.content);
+      const serialized = `${JSON.stringify(parsed.value, null, indent)}\n`;
       writeTextFileAtomic(target.absolutePath, serialized, eol);
     }
 
