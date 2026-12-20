@@ -12,6 +12,7 @@ import {
 } from '../detectors/index.js';
 import { auditClaudeSettings, auditMcpConfig } from './config-audit.js';
 import {
+  canonicalizePath,
   createOccurrenceCounter,
   DEFAULT_MAX_FILE_SIZE_BYTES,
   isBinaryBuffer,
@@ -104,7 +105,7 @@ export function resolveGitRoot(targetPath: string): string | null {
   if (!res.ok) return null;
 
   const trimmed = res.stdout.trim();
-  return trimmed.length > 0 ? path.resolve(trimmed) : null;
+  return trimmed.length > 0 ? canonicalizePath(trimmed) : null;
 }
 
 export function resolveGitDir(targetPath: string): string | null {
@@ -116,7 +117,7 @@ export function resolveGitDir(targetPath: string): string | null {
 
   const trimmed = res.stdout.trim();
   if (!trimmed) return null;
-  return path.resolve(cwd, trimmed);
+  return canonicalizePath(path.resolve(cwd, trimmed));
 }
 
 export function resolveGitHooksDir(targetPath: string): string | null {
@@ -128,7 +129,7 @@ export function resolveGitHooksDir(targetPath: string): string | null {
 
   const trimmed = res.stdout.trim();
   if (!trimmed) return null;
-  return path.resolve(cwd, trimmed);
+  return canonicalizePath(path.resolve(cwd, trimmed));
 }
 
 export function getGitTrackedFiles(repoRoot: string): Set<string> {
@@ -195,7 +196,7 @@ function resolveGitRepoWithWarning(
     };
   }
 
-  return { repoRoot: path.resolve(trimmed) };
+  return { repoRoot: canonicalizePath(trimmed) };
 }
 
 function rawDetectionToStagedFinding(

@@ -25,6 +25,7 @@ import {
   SECRET_ENV_KEY_RE,
 } from './config-audit.js';
 import {
+  canonicalizePath,
   createOccurrenceCounter,
   DEFAULT_MAX_FILE_SIZE_BYTES,
   isBinaryBuffer,
@@ -55,6 +56,7 @@ import {
 } from './targets.js';
 
 export {
+  canonicalizePath,
   safeReadTextFile,
   toPosixRelative,
   isBinaryBuffer,
@@ -427,7 +429,7 @@ function buildSummary(
 
 export async function scan(options: ScanOptions): Promise<ScanResult> {
   const startMs = Date.now();
-  const rootPath = path.resolve(options.targetPath);
+  const rootPath = canonicalizePath(options.targetPath);
   const maxBytes = options.maxFileSizeBytes ?? DEFAULT_MAX_FILE_SIZE_BYTES;
 
   const staged = Boolean(options.staged);

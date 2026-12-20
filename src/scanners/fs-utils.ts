@@ -43,10 +43,41 @@ export function toPosixPath(filePath: string): string {
   return filePath.replace(/\\/g, '/');
 }
 
+function normalizeWin32DriveLetter(p: string): string {
+  if (process.platform === 'win32' && /^[a-z]:/.test(p)) {
+    return p[0]!.toUpperCase() + p.slice(1);
+  }
+  return p;
+}
+
+export function canonicalizePath(p: string): string {
+  const resolved = path.resolve(p);
+  try {
+    return normalizeWin32DriveLetter(fs.realpathSync.native(resolved));
+  } catch {
+    const trailingSegments: string[] = [];
+    let current = resolved;
+    while (true) {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return normalizeWin32DriveLetter(resolved);
+      }
+      trailingSegments.unshift(path.basename(current));
+      current = parent;
+      try {
+        const canonicalAncestor = fs.realpathSync.native(current);
+        return normalizeWin32DriveLetter(path.join(canonicalAncestor, ...trailingSegments));
+      } catch {
+        // Continue walking up to the nearest existing ancestor
+      }
+    }
+  }
+}
+
 export function toPosixRelative(rootPath: string, absolutePath: string): string {
-  const resolvedRoot = path.resolve(rootPath);
-  const resolvedTarget = path.resolve(absolutePath);
-  const rel = path.relative(resolvedRoot, resolvedTarget);
+  const canonicalRoot = canonicalizePath(rootPath);
+  const canonicalTarget = canonicalizePath(absolutePath);
+  const rel = path.relative(canonicalRoot, canonicalTarget);
   let posix = toPosixPath(rel);
   if (posix.startsWith('./')) {
     posix = posix.slice(2);
@@ -55,8 +86,8 @@ export function toPosixRelative(rootPath: string, absolutePath: string): string 
 }
 
 export function formatHomeDisplayPath(homeDir: string, absolutePath: string): string {
-  const resolvedHome = path.resolve(homeDir);
-  const resolvedTarget = path.resolve(absolutePath);
+  const resolvedHome = canonicalizePath(homeDir);
+  const resolvedTarget = canonicalizePath(absolutePath);
   const rel = path.relative(resolvedHome, resolvedTarget);
   if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
     return `~/${toPosixPath(rel)}`;

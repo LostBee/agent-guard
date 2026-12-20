@@ -74,11 +74,50 @@ export function detectJsonIndent(content: string): string {
   return '  ';
 }
 
+function canonicalizePath(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  const realpathFn = fs.realpathSync.native ?? fs.realpathSync;
+
+  try {
+    return realpathFn(resolved);
+  } catch {
+    // Walk up until we find an existing ancestor that can be canonicalized
+    // (handles macOS /var -> /private/var and Windows 8.3 short paths even
+    // when the target file or directory does not exist yet).
+    const trailing: string[] = [];
+    let current = resolved;
+    while (true) {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return resolved;
+      }
+      trailing.unshift(path.basename(current));
+      current = parent;
+      try {
+        const canonicalAncestor = realpathFn(current);
+        return path.join(canonicalAncestor, ...trailing);
+      } catch {
+        // Keep walking up.
+      }
+    }
+  }
+}
+
+function isRelativeInside(rel: string): boolean {
+  return (
+    rel === '' ||
+    (rel !== '..' &&
+      !rel.startsWith(`..${path.sep}`) &&
+      !rel.startsWith('../') &&
+      !path.isAbsolute(rel))
+  );
+}
+
 function isInsideDir(parentDir: string, targetPath: string): boolean {
-  const resolvedParent = path.resolve(parentDir);
-  const resolvedTarget = path.resolve(targetPath);
-  const rel = path.relative(resolvedParent, resolvedTarget);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  const canonicalParent = canonicalizePath(parentDir);
+  const canonicalTarget = canonicalizePath(targetPath);
+  const rel = path.relative(canonicalParent, canonicalTarget);
+  return isRelativeInside(rel);
 }
 
 function sanitizeBackupName(rawName: string): string {
@@ -97,55 +136,62 @@ function resolveBackupDestination(
   resolvedFile: string,
   options?: CreateBackupOptions,
 ): { destDir: string; stem: string } {
-  const home = path.resolve(options?.homeDir ?? os.homedir());
+  const canonicalFile = canonicalizePath(resolvedFile);
+  const home = canonicalizePath(options?.homeDir ?? os.homedir());
 
   if (options?.backupDir) {
-    const destDir = path.resolve(options.backupDir);
+    const destDir = canonicalizePath(options.backupDir);
     const baseRoot = options.repoRoot ?? options.rootPath;
+    const canonicalBaseRoot = baseRoot ? canonicalizePath(baseRoot) : undefined;
+    const canonicalGitDir = options.gitDir ? canonicalizePath(options.gitDir) : undefined;
     let rawName: string;
-    if (baseRoot && isInsideDir(baseRoot, resolvedFile)) {
-      rawName = toPosixRelative(baseRoot, resolvedFile);
-    } else if (options.gitDir && isInsideDir(options.gitDir, resolvedFile)) {
-      rawName = toPosixRelative(options.gitDir, resolvedFile);
-    } else if (isInsideDir(home, resolvedFile)) {
-      rawName = toPosixRelative(home, resolvedFile);
+    if (canonicalBaseRoot && isInsideDir(canonicalBaseRoot, canonicalFile)) {
+      rawName = toPosixRelative(canonicalBaseRoot, canonicalFile);
+    } else if (canonicalGitDir && isInsideDir(canonicalGitDir, canonicalFile)) {
+      rawName = toPosixRelative(canonicalGitDir, canonicalFile);
+    } else if (isInsideDir(home, canonicalFile)) {
+      rawName = toPosixRelative(home, canonicalFile);
     } else {
-      rawName = path.basename(resolvedFile);
+      rawName = path.basename(canonicalFile);
     }
     return { destDir, stem: sanitizeBackupName(rawName) };
   }
 
-  const probeDir = options?.rootPath ? path.resolve(options.rootPath) : path.dirname(resolvedFile);
+  const probeDir = options?.rootPath
+    ? canonicalizePath(options.rootPath)
+    : path.dirname(canonicalFile);
   const gitDir =
     options?.gitDir !== undefined ? options.gitDir : resolveGitDir(probeDir);
   const repoRoot =
     options?.repoRoot !== undefined ? options.repoRoot : resolveGitRoot(probeDir);
 
   if (gitDir) {
-    const resolvedGitDir = path.resolve(gitDir);
-    if (repoRoot && isInsideDir(repoRoot, resolvedFile)) {
-      const relPosix = toPosixRelative(repoRoot, resolvedFile);
+    const canonicalGitDir = canonicalizePath(gitDir);
+    const canonicalRepoRoot = repoRoot ? canonicalizePath(repoRoot) : null;
+    if (canonicalRepoRoot && isInsideDir(canonicalRepoRoot, canonicalFile)) {
+      const relPosix = toPosixRelative(canonicalRepoRoot, canonicalFile);
       return {
-        destDir: path.join(resolvedGitDir, 'agent-guard-backups'),
+        destDir: path.join(canonicalGitDir, 'agent-guard-backups'),
         stem: sanitizeBackupName(relPosix),
       };
     }
-    if (isInsideDir(resolvedGitDir, resolvedFile)) {
-      const relPosix = toPosixRelative(resolvedGitDir, resolvedFile);
+    if (isInsideDir(canonicalGitDir, canonicalFile)) {
+      const relPosix = toPosixRelative(canonicalGitDir, canonicalFile);
       return {
-        destDir: path.join(resolvedGitDir, 'agent-guard-backups'),
+        destDir: path.join(canonicalGitDir, 'agent-guard-backups'),
         stem: sanitizeBackupName(relPosix),
       };
     }
   }
 
+  const canonicalRootPath = options?.rootPath ? canonicalizePath(options.rootPath) : undefined;
   let fallbackName: string;
-  if (options?.rootPath && isInsideDir(options.rootPath, resolvedFile)) {
-    fallbackName = toPosixRelative(options.rootPath, resolvedFile);
-  } else if (isInsideDir(home, resolvedFile)) {
-    fallbackName = toPosixRelative(home, resolvedFile);
+  if (canonicalRootPath && isInsideDir(canonicalRootPath, canonicalFile)) {
+    fallbackName = toPosixRelative(canonicalRootPath, canonicalFile);
+  } else if (isInsideDir(home, canonicalFile)) {
+    fallbackName = toPosixRelative(home, canonicalFile);
   } else {
-    fallbackName = path.basename(resolvedFile);
+    fallbackName = path.basename(canonicalFile);
   }
 
   return {
@@ -288,15 +334,15 @@ export function formatDisplayPath(
   homeDir?: string,
 ): string {
   if (isGlobal) {
-    const home = path.resolve(homeDir ?? os.homedir());
-    const resolved = path.resolve(absolutePath);
+    const home = canonicalizePath(homeDir ?? os.homedir());
+    const resolved = canonicalizePath(absolutePath);
     const rel = path.relative(home, resolved);
-    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+    if (rel && isRelativeInside(rel)) {
       return `~/${rel.split(path.sep).join('/')}`;
     }
     return resolved.split(path.sep).join('/');
   }
-  return toPosixRelative(rootPath, absolutePath);
+  return toPosixRelative(canonicalizePath(rootPath), canonicalizePath(absolutePath));
 }
 
 /**

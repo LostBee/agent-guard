@@ -27,7 +27,7 @@
     "build": "tsc -p tsconfig.json",
     "prepare": "npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
-    "test": "tsc -p tsconfig.test.json && node --test dist-test/test",
+    "test": "tsc -p tsconfig.test.json && node --test dist-test/test/detectors.test.js dist-test/test/scanners.test.js dist-test/test/remediate.test.js dist-test/test/cli.test.js",
     "clean": "node -e \"const fs=require('fs'); fs.rmSync('dist',{recursive:true,force:true}); fs.rmSync('dist-test',{recursive:true,force:true});\""
   },
   "keywords": [
