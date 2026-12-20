@@ -242,7 +242,7 @@ Manages a git `pre-commit` hook that runs `agent-guard scan --staged`. Resolves 
 
 Uses the composite action defined in [`action.yml`](action.yml). Available inputs: `path` (default `.`), `fail-on` (default `high`), `sarif-file` (default `''`), and `git-history` (default `'false'`).
 
-Pin security actions to an immutable release tag (`@v0.1.0`) or a full commit SHA rather than a moving branch like `@main`, so upstream branch changes cannot silently alter what executes in CI with access to your repository.
+Pin security actions to an immutable release tag (`@v0.1.1`) or a full commit SHA rather than a moving branch like `@main`, so upstream branch changes cannot silently alter what executes in CI with access to your repository.
 
 ```yaml
 name: agent-guard
@@ -267,7 +267,7 @@ jobs:
         id: guard
         continue-on-error: true
         # Prefer pinning to a full commit SHA in high-security repos
-        uses: LostBee/agent-guard@v0.1.0
+        uses: LostBee/agent-guard@v0.1.1
         with:
           path: '.'
           fail-on: 'high'

@@ -1,6 +1,6 @@
 {
   "name": "agent-guard",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-dependency offline CLI, pre-commit hook, and GitHub Action that detects and remediates plaintext secrets leaked in AI coding agent configs (.claude, .cursor, .codex, .windsurf, MCP, .env, shell history).",
   "license": "MIT",
   "type": "module",
