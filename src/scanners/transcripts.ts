@@ -12,6 +12,7 @@ import {
 import {
   BINARY_CHECK_BYTES,
   classifyFsErrorCode,
+  countNewlinesBeforeOffset,
   createOccurrenceCounter,
   formatHomeDisplayPath,
   isBinaryBuffer,
@@ -31,8 +32,6 @@ export interface TranscriptScanOutput {
   filesSkipped: number;
 }
 
-const DEFAULT_MAX_TRANSCRIPT_FILES = 200;
-const DEFAULT_MAX_BYTES_PER_FILE = 10 * 1024 * 1024; // 10 MiB
 const MAX_WALK_DEPTH = 5;
 const MAX_JSON_DEPTH = 32;
 const MAX_BASE64_BLOB_LENGTH = 4096;
@@ -40,7 +39,7 @@ const MAX_FALLBACK_LINE_LENGTH = 65_536;
 const MAX_SNIPPET_LENGTH = 140;
 
 const TRANSCRIPT_REMEDIATION =
-  'Rotate this credential and delete or scrub the session transcript file (see anthropics/claude-code#95680).';
+  'Rotate this credential and delete the session transcript file (or lower `cleanupPeriodDays` in `~/.claude/settings.json` to shorten retention; see anthropics/claude-code#95680).';
 
 const SHELL_TOOL_NAMES: ReadonlySet<string> = new Set([
   'bash',
@@ -243,14 +242,14 @@ export function discoverTranscriptTargets(
   homeDir?: string,
   env?: Record<string, string | undefined>,
   options?: { maxFiles?: number },
-): { targets: TranscriptTarget[]; warnings: ScanWarning[] } {
+): { targets: TranscriptTarget[]; warnings: ScanWarning[]; skippedFiles: number } {
   const resolvedHome = path.resolve(homeDir ?? os.homedir());
   // Keep tests deterministic when homeDir is overridden without env
   const resolvedEnv = env ?? (homeDir ? {} : process.env);
   const maxFiles =
     options?.maxFiles !== undefined
       ? Math.max(0, Math.floor(options.maxFiles))
-      : DEFAULT_MAX_TRANSCRIPT_FILES;
+      : undefined;
 
   const warnings: ScanWarning[] = [];
   const candidateRoots: string[] = [path.join(resolvedHome, '.claude', 'projects')];
@@ -414,18 +413,18 @@ export function discoverTranscriptTargets(
     return a.absolutePath.localeCompare(b.absolutePath);
   });
 
-  if (allTargets.length > maxFiles) {
-    const skippedCount = allTargets.length - maxFiles;
+  if (maxFiles !== undefined && allTargets.length > maxFiles) {
+    const skippedFiles = allTargets.length - maxFiles;
     const warningRoot = existingRoots[0] ?? path.join(resolvedHome, '.claude', 'projects');
     warnings.push({
-      code: 'FILE_TOO_LARGE',
+      code: 'FILE_LIMIT_REACHED',
       file: formatHomeDisplayPath(resolvedHome, warningRoot),
-      message: `Found ${allTargets.length} Claude Code transcript files; scanning the ${maxFiles} most recent and skipping ${skippedCount} older transcript file${skippedCount === 1 ? '' : 's'}.`,
+      message: `Found ${allTargets.length} Claude Code transcript files; scanning the ${maxFiles} most recent and skipping ${skippedFiles} older transcript file${skippedFiles === 1 ? '' : 's'} (pass \`--max-transcripts all\` to include older files).`,
     });
-    return { targets: allTargets.slice(0, maxFiles), warnings };
+    return { targets: allTargets.slice(0, maxFiles), warnings, skippedFiles };
   }
 
-  return { targets: allTargets, warnings };
+  return { targets: allTargets, warnings, skippedFiles: 0 };
 }
 
 function recordDetection(
@@ -557,10 +556,17 @@ function scanTranscriptLine(
 interface BinaryPrecheckResult {
   ok: boolean;
   sizeBytes: number;
+  isTailOnly: boolean;
+  startOffset: number;
+  startNewlines: number;
+  prevByteIsNewline: boolean;
   warning?: ScanWarning;
 }
 
-function precheckTranscriptFile(target: TranscriptTarget): BinaryPrecheckResult {
+function precheckTranscriptFile(
+  target: TranscriptTarget,
+  maxBytesPerFile?: number,
+): BinaryPrecheckResult {
   let fd: number | undefined;
   try {
     fd = fs.openSync(target.absolutePath, 'r');
@@ -569,6 +575,10 @@ function precheckTranscriptFile(target: TranscriptTarget): BinaryPrecheckResult 
       return {
         ok: false,
         sizeBytes: 0,
+        isTailOnly: false,
+        startOffset: 0,
+        startNewlines: 0,
+        prevByteIsNewline: false,
         warning: {
           code: 'READ_ERROR',
           file: target.displayPath,
@@ -585,6 +595,10 @@ function precheckTranscriptFile(target: TranscriptTarget): BinaryPrecheckResult 
         return {
           ok: false,
           sizeBytes: st.size,
+          isTailOnly: false,
+          startOffset: 0,
+          startNewlines: 0,
+          prevByteIsNewline: false,
           warning: {
             code: 'BINARY_SKIPPED',
             file: target.displayPath,
@@ -594,11 +608,32 @@ function precheckTranscriptFile(target: TranscriptTarget): BinaryPrecheckResult 
       }
     }
 
-    return { ok: true, sizeBytes: st.size };
+    const isTailOnly = maxBytesPerFile !== undefined && st.size > maxBytesPerFile;
+    const startOffset = isTailOnly ? st.size - maxBytesPerFile : 0;
+    let startNewlines = 0;
+    let prevByteIsNewline = false;
+    if (isTailOnly && startOffset > 0) {
+      const counted = countNewlinesBeforeOffset(fd, startOffset);
+      startNewlines = counted.newlines;
+      prevByteIsNewline = counted.prevByteIsNewline;
+    }
+
+    return {
+      ok: true,
+      sizeBytes: st.size,
+      isTailOnly,
+      startOffset,
+      startNewlines,
+      prevByteIsNewline,
+    };
   } catch (err) {
     return {
       ok: false,
       sizeBytes: 0,
+      isTailOnly: false,
+      startOffset: 0,
+      startNewlines: 0,
+      prevByteIsNewline: false,
       warning: {
         code: classifyFsErrorCode(err),
         file: target.displayPath,
@@ -625,18 +660,19 @@ export async function scanClaudeTranscripts(options?: {
   const maxBytesPerFile =
     options?.maxBytesPerFile !== undefined
       ? Math.max(1, Math.floor(options.maxBytesPerFile))
-      : DEFAULT_MAX_BYTES_PER_FILE;
+      : undefined;
 
-  const { targets, warnings } = discoverTranscriptTargets(options?.homeDir, options?.env, {
+  const discovered = discoverTranscriptTargets(options?.homeDir, options?.env, {
     maxFiles: options?.maxFiles,
   });
+  const { targets, warnings } = discovered;
 
   const findings: Finding[] = [];
   let filesScanned = 0;
-  let filesSkipped = 0;
+  let filesSkipped = discovered.skippedFiles;
 
   for (const target of targets) {
-    const precheck = precheckTranscriptFile(target);
+    const precheck = precheckTranscriptFile(target, maxBytesPerFile);
     if (!precheck.ok) {
       if (precheck.warning) {
         warnings.push(precheck.warning);
@@ -645,11 +681,9 @@ export async function scanClaudeTranscripts(options?: {
       continue;
     }
 
-    const sizeBytes = precheck.sizeBytes;
-    const isTailOnly = sizeBytes > maxBytesPerFile;
-    const startOffset = isTailOnly ? sizeBytes - maxBytesPerFile : 0;
+    const { sizeBytes, isTailOnly, startOffset, startNewlines, prevByteIsNewline } = precheck;
 
-    if (isTailOnly) {
+    if (isTailOnly && maxBytesPerFile !== undefined) {
       warnings.push({
         code: 'FILE_TOO_LARGE',
         file: target.displayPath,
@@ -672,11 +706,14 @@ export async function scanClaudeTranscripts(options?: {
 
     let streamOk = true;
     try {
-      let rawLineIndex = 0;
+      let rawLineIndex = isTailOnly ? startNewlines : 0;
+      let isFirstStreamedLine = true;
       for await (const rawLine of rl) {
         rawLineIndex += 1;
-        // Drop potentially partial first line when seeking mid-file
-        if (isTailOnly && rawLineIndex === 1) {
+        const wasFirst = isFirstStreamedLine;
+        isFirstStreamedLine = false;
+        // Drop potentially partial first line when seeking mid-line
+        if (isTailOnly && !prevByteIsNewline && wasFirst) {
           continue;
         }
         const line =

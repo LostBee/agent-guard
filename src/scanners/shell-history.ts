@@ -17,6 +17,7 @@ export interface ShellHistoryTarget {
   shell: ShellKind;
   absolutePath: string;
   displayPath: string;
+  isSessionFile?: boolean;
 }
 
 export interface ParsedHistoryCommand {
@@ -34,7 +35,14 @@ export interface ShellHistoryScanOutput {
 export const MAX_ZSH_SESSION_FILES = 500;
 const MAX_HISTORY_COMMANDS = 10_000;
 const ZSH_EXTENDED_RE = /^:\s*\d+:\d+;(.*)$/;
-const ZSH_SESSION_HISTORY_RE = /\.history(?:new)?$/i;
+const SESSION_HISTORY_RE = /\.history(?:new)?$/i;
+
+const GENERIC_SHELL_HISTORY_REMEDIATION =
+  'Remove the sensitive line from shell history, rotate the credential, and avoid passing raw secrets inline on the CLI.';
+const ZSH_SESSION_REMEDIATION =
+  'Remove the sensitive line from both ~/.zsh_history and ~/.zsh_sessions/ (Apple Terminal restores per-session files), rotate the credential, and optionally set SHELL_SESSION_HISTORY=0 in ~/.zshenv to disable per-session files.';
+const BASH_SESSION_REMEDIATION =
+  'Remove the sensitive line from both ~/.bash_history and ~/.bash_sessions/ (Apple Terminal restores per-session files), rotate the credential, and optionally set SHELL_SESSION_HISTORY=0 in ~/.bash_profile (or create ~/.bash_sessions_disable) to disable per-session files.';
 
 interface ShellHistoryDiscoveryResult {
   targets: ShellHistoryTarget[];
@@ -52,14 +60,23 @@ function discoverShellHistoryInternal(
 
   const candidates: Array<{ shell: ShellKind; absPath: string }> = [];
 
-  // Bash
+  // $HISTFILE (infer zsh vs bash from filename) and ~/.bash_history
   const histFile = resolvedEnv['HISTFILE'];
   if (histFile && histFile.trim().length > 0) {
-    candidates.push({ shell: 'bash', absPath: path.resolve(histFile) });
+    const resolvedHistFile = path.resolve(histFile.trim());
+    const histShell: ShellKind = path.basename(resolvedHistFile).toLowerCase().includes('zsh')
+      ? 'zsh'
+      : 'bash';
+    candidates.push({ shell: histShell, absPath: resolvedHistFile });
   }
   candidates.push({ shell: 'bash', absPath: path.join(resolvedHome, '.bash_history') });
 
-  // Zsh
+  // Zsh ($ZDOTDIR/.zsh_history and ~/.zsh_history)
+  const zdotdir = resolvedEnv['ZDOTDIR'];
+  const trimmedZdotdir = zdotdir && zdotdir.trim().length > 0 ? path.resolve(zdotdir.trim()) : undefined;
+  if (trimmedZdotdir) {
+    candidates.push({ shell: 'zsh', absPath: path.join(trimmedZdotdir, '.zsh_history') });
+  }
   candidates.push({ shell: 'zsh', absPath: path.join(resolvedHome, '.zsh_history') });
 
   // Fish
@@ -143,33 +160,42 @@ function discoverShellHistoryInternal(
     }
   }
 
-  // macOS Apple Terminal ~/.zsh_sessions/ and $SHELL_SESSION_DIR
-  const sessionDirs: string[] = [];
+  // macOS Apple Terminal ~/.zsh_sessions/, $ZDOTDIR/.zsh_sessions/, ~/.bash_sessions/, and $SHELL_SESSION_DIR
+  const sessionDirs: Array<{ dirPath: string; shell: ShellKind }> = [];
   const seenSessionDirs = new Set<string>();
-  const pushSessionDir = (dirPath: string): void => {
+  const pushSessionDir = (dirPath: string, shell: ShellKind): void => {
     const resolvedDir = path.resolve(dirPath);
     const dirKey = normalizeKey(resolvedDir);
     if (seenSessionDirs.has(dirKey)) return;
     seenSessionDirs.add(dirKey);
-    sessionDirs.push(resolvedDir);
+    sessionDirs.push({ dirPath: resolvedDir, shell });
   };
 
   const shellSessionDir = resolvedEnv['SHELL_SESSION_DIR'];
   if (shellSessionDir && shellSessionDir.trim().length > 0) {
-    pushSessionDir(shellSessionDir.trim());
+    const resolvedSessionDir = path.resolve(shellSessionDir.trim());
+    const sessionShell: ShellKind = path.basename(resolvedSessionDir).toLowerCase().includes('bash')
+      ? 'bash'
+      : 'zsh';
+    pushSessionDir(resolvedSessionDir, sessionShell);
   }
-  pushSessionDir(path.join(resolvedHome, '.zsh_sessions'));
+  if (trimmedZdotdir) {
+    pushSessionDir(path.join(trimmedZdotdir, '.zsh_sessions'), 'zsh');
+  }
+  pushSessionDir(path.join(resolvedHome, '.zsh_sessions'), 'zsh');
+  pushSessionDir(path.join(resolvedHome, '.bash_sessions'), 'bash');
 
-  interface ZshSessionEntry {
+  interface SessionEntry {
+    shell: ShellKind;
     absolutePath: string;
     fileName: string;
     mtimeMs: number;
   }
 
-  const sessionEntries: ZshSessionEntry[] = [];
+  const sessionEntries: SessionEntry[] = [];
   let firstMatchedSessionDir: string | undefined;
 
-  for (const sessionDir of sessionDirs) {
+  for (const { dirPath: sessionDir, shell: sessionShell } of sessionDirs) {
     let entries: string[];
     try {
       const dirStat = fs.statSync(sessionDir);
@@ -181,7 +207,7 @@ function discoverShellHistoryInternal(
     }
 
     for (const entryName of entries) {
-      if (!ZSH_SESSION_HISTORY_RE.test(entryName)) continue;
+      if (!SESSION_HISTORY_RE.test(entryName)) continue;
       const fullPath = path.resolve(sessionDir, entryName);
       const key = normalizeKey(fullPath);
       if (seen.has(key)) continue;
@@ -194,6 +220,7 @@ function discoverShellHistoryInternal(
             firstMatchedSessionDir = sessionDir;
           }
           sessionEntries.push({
+            shell: sessionShell,
             absolutePath: fullPath,
             fileName: entryName,
             mtimeMs: st.mtimeMs,
@@ -221,19 +248,20 @@ function discoverShellHistoryInternal(
     skippedFiles = totalFound - MAX_ZSH_SESSION_FILES;
     sessionEntries.length = MAX_ZSH_SESSION_FILES;
     warnings.push({
-      code: 'FILE_TOO_LARGE',
+      code: 'FILE_LIMIT_REACHED',
       file: firstMatchedSessionDir
         ? formatHomeDisplayPath(resolvedHome, firstMatchedSessionDir)
         : '~/.zsh_sessions',
-      message: `Found ${totalFound} zsh session history files; capped at the ${MAX_ZSH_SESSION_FILES} most recent files (${skippedFiles} older files skipped).`,
+      message: `Found ${totalFound} shell session history files; capped at the ${MAX_ZSH_SESSION_FILES} most recent files (${skippedFiles} older files skipped).`,
     });
   }
 
   for (const entry of sessionEntries) {
     targets.push({
-      shell: 'zsh',
+      shell: entry.shell,
       absolutePath: entry.absolutePath,
       displayPath: formatHomeDisplayPath(resolvedHome, entry.absolutePath),
+      isSessionFile: true,
     });
   }
 
@@ -247,19 +275,22 @@ export function discoverShellHistoryTargets(
   return discoverShellHistoryInternal(homeDir, env).targets;
 }
 
-export function parseBashOrPowerShellHistory(content: string): ParsedHistoryCommand[] {
+export function parseBashOrPowerShellHistory(
+  content: string,
+  startLine = 1,
+): ParsedHistoryCommand[] {
   const lines = content.split(/\r?\n/);
   const commands: ParsedHistoryCommand[] = [];
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
     if (line.trim().length === 0) continue;
-    commands.push({ command: line, line: i + 1 });
+    commands.push({ command: line, line: startLine + i });
   }
   return commands;
 }
 
-export function parseZshHistory(content: string): ParsedHistoryCommand[] {
+export function parseZshHistory(content: string, startLine = 1): ParsedHistoryCommand[] {
   const lines = content.split(/\r?\n/);
   const commands: ParsedHistoryCommand[] = [];
 
@@ -271,7 +302,7 @@ export function parseZshHistory(content: string): ParsedHistoryCommand[] {
       continue;
     }
 
-    const startLine = i + 1;
+    const cmdStartLine = startLine + i;
     const extMatch = ZSH_EXTENDED_RE.exec(raw);
     let cmd = extMatch && extMatch[1] !== undefined ? extMatch[1] : raw;
 
@@ -282,7 +313,7 @@ export function parseZshHistory(content: string): ParsedHistoryCommand[] {
     }
 
     if (cmd.trim().length > 0) {
-      commands.push({ command: cmd, line: startLine });
+      commands.push({ command: cmd, line: cmdStartLine });
     }
     i += 1;
   }
@@ -290,7 +321,7 @@ export function parseZshHistory(content: string): ParsedHistoryCommand[] {
   return commands;
 }
 
-export function parseFishHistory(content: string): ParsedHistoryCommand[] {
+export function parseFishHistory(content: string, startLine = 1): ParsedHistoryCommand[] {
   const lines = content.split(/\r?\n/);
   const commands: ParsedHistoryCommand[] = [];
 
@@ -304,23 +335,41 @@ export function parseFishHistory(content: string): ParsedHistoryCommand[] {
       ch === 'n' ? ' ' : '\\',
     );
     if (unescaped.trim().length > 0) {
-      commands.push({ command: unescaped, line: i + 1 });
+      commands.push({ command: unescaped, line: startLine + i });
     }
   }
 
   return commands;
 }
 
-function parseCommandsForShell(shell: ShellKind, content: string): ParsedHistoryCommand[] {
+function parseCommandsForShell(
+  shell: ShellKind,
+  content: string,
+  startLine = 1,
+): ParsedHistoryCommand[] {
   switch (shell) {
     case 'zsh':
-      return parseZshHistory(content);
+      return parseZshHistory(content, startLine);
     case 'fish':
-      return parseFishHistory(content);
+      return parseFishHistory(content, startLine);
     case 'bash':
     case 'powershell':
-      return parseBashOrPowerShellHistory(content);
+      return parseBashOrPowerShellHistory(content, startLine);
   }
+}
+
+function getShellHistoryRemediation(
+  target: ShellHistoryTarget,
+  hasZshSessionFiles: boolean,
+  hasBashSessionFiles: boolean,
+): string {
+  if (target.shell === 'zsh' && (target.isSessionFile || hasZshSessionFiles)) {
+    return ZSH_SESSION_REMEDIATION;
+  }
+  if (target.shell === 'bash' && (target.isSessionFile || hasBashSessionFiles)) {
+    return BASH_SESSION_REMEDIATION;
+  }
+  return GENERIC_SHELL_HISTORY_REMEDIATION;
 }
 
 export function scanShellHistory(options?: {
@@ -338,6 +387,8 @@ export function scanShellHistory(options?: {
   warnings.push(...discovered.warnings);
   filesSkipped += discovered.skippedFiles;
   const targets = discovered.targets;
+  const hasZshSessionFiles = targets.some((t) => t.isSessionFile && t.shell === 'zsh');
+  const hasBashSessionFiles = targets.some((t) => t.isSessionFile && t.shell === 'bash');
 
   for (const target of targets) {
     const read = safeReadTailTextFile(target.absolutePath, maxBytes);
@@ -354,7 +405,7 @@ export function scanShellHistory(options?: {
     }
 
     filesScanned += 1;
-    let commands = parseCommandsForShell(target.shell, read.content);
+    let commands = parseCommandsForShell(target.shell, read.content, read.startLine ?? 1);
     if (commands.length > MAX_HISTORY_COMMANDS) {
       commands = commands.slice(-MAX_HISTORY_COMMANDS);
       if (!read.truncated) {
@@ -405,8 +456,7 @@ export function scanShellHistory(options?: {
           maskedMatch: d.maskedMatch,
           maskedSnippet: d.maskedSnippet,
           message: `${d.ruleName} found in ${target.shell} history (${d.maskedMatch}).`,
-          remediation:
-            'Remove the sensitive line from shell history, rotate the credential, and avoid passing raw secrets inline on the CLI.',
+          remediation: getShellHistoryRemediation(target, hasZshSessionFiles, hasBashSessionFiles),
           autoFixable: false,
           suggestedEnvVar: d.suggestedEnvVar,
         });

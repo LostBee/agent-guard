@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
@@ -14,7 +15,15 @@ import {
   stripJsonComments,
   toPosixRelative,
 } from '../src/scanners/index.js';
-import { discoverShellHistoryTargets, scanShellHistory } from '../src/scanners/shell-history.js';
+import { countNewlinesBeforeOffset, safeReadTailTextFile } from '../src/scanners/fs-utils.js';
+import {
+  MAX_ZSH_SESSION_FILES,
+  discoverShellHistoryTargets,
+  parseBashOrPowerShellHistory,
+  parseFishHistory,
+  parseZshHistory,
+  scanShellHistory,
+} from '../src/scanners/shell-history.js';
 import {
   SYNTHETIC,
   createTempDir,
@@ -86,6 +95,74 @@ describe('JSONC and file reading utilities', () => {
     const root = path.resolve('repo');
     const nested = path.join(root, '.claude', 'settings.local.json');
     assert.equal(toPosixRelative(root, nested), '.claude/settings.local.json');
+  });
+
+  it('computes exact startLine in safeReadTailTextFile for full, boundary, mid-line, CRLF, and >64 KiB offsets', () => {
+    const tmp = createTempDir('agent-guard-tail-utils-');
+    try {
+      // Full file (not truncated) -> startLine: 1
+      const small = tmp.write('small.txt', 'line1\nline2\nline3\n');
+      const fullRes = safeReadTailTextFile(small, 1024);
+      assert.equal(fullRes.ok, true);
+      assert.equal(fullRes.truncated, false);
+      assert.equal(fullRes.startLine, 1);
+
+      // Exact LF line boundary: "aaa\n" (4) + "bbb\n" (4) + "ccc\n" (4) = 12 bytes
+      const lfFile = tmp.write('lf.txt', 'aaa\nbbb\nccc\n');
+      // maxBytes = 8 -> offset = 4 (right after 'aaa\n'): prevByteIsNewline = true -> keeps line 2
+      const exactRes = safeReadTailTextFile(lfFile, 8);
+      assert.equal(exactRes.ok, true);
+      assert.equal(exactRes.truncated, true);
+      assert.equal(exactRes.startLine, 2);
+      assert.equal(exactRes.content, 'bbb\nccc\n');
+
+      // Mid-line: maxBytes = 7 -> offset = 5 (after 'aaa\nb'): drops partial 'bb\n' -> starts at line 3
+      const midRes = safeReadTailTextFile(lfFile, 7);
+      assert.equal(midRes.ok, true);
+      assert.equal(midRes.truncated, true);
+      assert.equal(midRes.startLine, 3);
+      assert.equal(midRes.content, 'ccc\n');
+
+      // No newline in tail: "aaa\nbbb\nccc" (11 bytes), maxBytes = 2 -> offset = 9 ('cc')
+      const noTrail = tmp.write('notrail.txt', 'aaa\nbbb\nccc');
+      const noNlRes = safeReadTailTextFile(noTrail, 2);
+      assert.equal(noNlRes.ok, true);
+      assert.equal(noNlRes.truncated, true);
+      assert.equal(noNlRes.startLine, 3);
+      assert.equal(noNlRes.content, 'cc');
+
+      // CRLF: "aaa\r\n" (5) + "bbb\r\n" (5) + "ccc\r\n" (5) = 15 bytes
+      const crlfFile = tmp.write('crlf.txt', 'aaa\r\nbbb\r\nccc\r\n');
+      // Exact boundary: maxBytes = 10 -> offset = 5 -> startLine = 2
+      const crlfExact = safeReadTailTextFile(crlfFile, 10);
+      assert.equal(crlfExact.ok, true);
+      assert.equal(crlfExact.startLine, 2);
+      assert.equal(crlfExact.content, 'bbb\r\nccc\r\n');
+
+      // Split right between \r and \n: maxBytes = 11 -> offset = 4 -> drops leading \n, startLine = 2
+      const crlfSplit = safeReadTailTextFile(crlfFile, 11);
+      assert.equal(crlfSplit.ok, true);
+      assert.equal(crlfSplit.startLine, 2);
+      assert.equal(crlfSplit.content, 'bbb\r\nccc\r\n');
+
+      // Multi-chunk (>64 KiB) countNewlinesBeforeOffset
+      const chunkLines = Array.from({ length: 2000 }, (_, i) => `row-${String(i + 1).padStart(4, '0')}-${'x'.repeat(40)}`);
+      const bigText = chunkLines.join('\n') + '\n';
+      const bigFile = tmp.write('big-chunks.txt', bigText);
+      const offsetAfter1500 = Buffer.byteLength(chunkLines.slice(0, 1500).join('\n') + '\n', 'utf8');
+      assert.ok(offsetAfter1500 > 65_536, 'Expected offset > 64 KiB for multi-chunk test');
+      const fd = fs.openSync(bigFile, 'r');
+      try {
+        const atBoundary = countNewlinesBeforeOffset(fd, offsetAfter1500);
+        assert.deepEqual(atBoundary, { newlines: 1500, prevByteIsNewline: true });
+        const midLine = countNewlinesBeforeOffset(fd, offsetAfter1500 + 3);
+        assert.deepEqual(midLine, { newlines: 1500, prevByteIsNewline: false });
+      } finally {
+        fs.closeSync(fd);
+      }
+    } finally {
+      tmp.cleanup();
+    }
   });
 });
 
@@ -957,6 +1034,214 @@ describe('v0.2.0 macOS ~/.zsh_sessions/ and $SHELL_SESSION_DIR', () => {
       home.cleanup();
     }
   });
+
+  it('discovers ~/.bash_sessions/, honors $ZDOTDIR, infers $HISTFILE and $SHELL_SESSION_DIR shells, and tailors remediation', () => {
+    const home = createTempDir('agent-guard-sh-home-');
+    const zdotdir = createTempDir('agent-guard-zdotdir-');
+    const bashSessEnv = createTempDir('agent-guard-custom-bash-sessions-');
+    const customHistDir = createTempDir('agent-guard-histfile-');
+    try {
+      const zshHistKey = SYNTHETIC.anthropicKey();
+      const zshSessKey = SYNTHETIC.githubToken();
+      const zdotKey = SYNTHETIC.openaiKey();
+      const bashHistKey = SYNTHETIC.groqKey();
+      const bashSessKey = SYNTHETIC.openRouterKey();
+      const histFileZshKey = SYNTHETIC.slackToken();
+      const envBashSessKey = SYNTHETIC.gitlabToken();
+
+      home.write('.zsh_history', `: 1700000001:0;export ANTHROPIC_API_KEY=${zshHistKey}\n`);
+      home.write('.bash_history', `export GROQ_API_KEY=${bashHistKey}\n`);
+      home.write('.bash_sessions/1111-2222.history', `export OPENROUTER_API_KEY=${bashSessKey}\n`);
+      home.write('.bash_sessions/3333-4444.HISTORYNEW', 'echo clean\n');
+      home.write('.bash_sessions/ignored.session', 'echo ignore\n');
+      zdotdir.write('.zsh_history', `: 1700000002:0;export OPENAI_API_KEY=${zdotKey}\n`);
+      zdotdir.write('.zsh_sessions/aaaa-bbbb.history', `: 1700000003:0;export GITHUB_TOKEN=${zshSessKey}\n`);
+      bashSessEnv.write('cccc-dddd.history', `export GITLAB_TOKEN=${envBashSessKey}\n`);
+      const zshHistFile = customHistDir.write('custom_zsh_history', `: 1700000004:0;export SLACK_TOKEN=${histFileZshKey}\n`);
+
+      const env = {
+        ZDOTDIR: zdotdir.dir,
+        SHELL_SESSION_DIR: bashSessEnv.dir,
+        HISTFILE: zshHistFile,
+      };
+
+      const targets = discoverShellHistoryTargets(home.dir, env);
+      const byAbs = new Map(targets.map((t) => [path.resolve(t.absolutePath), t]));
+
+      // $ZDOTDIR/.zsh_history and $ZDOTDIR/.zsh_sessions/*.history
+      assert.equal(byAbs.get(path.resolve(zdotdir.dir, '.zsh_history'))?.shell, 'zsh');
+      assert.equal(byAbs.get(path.resolve(zdotdir.dir, '.zsh_sessions/aaaa-bbbb.history'))?.shell, 'zsh');
+      // ~/.bash_sessions/*.history and *.HISTORYNEW (excluding ignored.session)
+      assert.equal(byAbs.get(path.resolve(home.dir, '.bash_sessions/1111-2222.history'))?.shell, 'bash');
+      assert.equal(byAbs.get(path.resolve(home.dir, '.bash_sessions/3333-4444.HISTORYNEW'))?.shell, 'bash');
+      assert.equal(byAbs.has(path.resolve(home.dir, '.bash_sessions/ignored.session')), false);
+      // $SHELL_SESSION_DIR with 'bash' in basename -> bash
+      assert.equal(byAbs.get(path.resolve(bashSessEnv.dir, 'cccc-dddd.history'))?.shell, 'bash');
+      // $HISTFILE with 'zsh' in basename -> zsh
+      assert.equal(byAbs.get(path.resolve(zshHistFile))?.shell, 'zsh');
+
+      // Deduplication when ZDOTDIR === home.dir
+      const dedupTargets = discoverShellHistoryTargets(home.dir, { ZDOTDIR: home.dir });
+      const zshHistMatches = dedupTargets.filter((t) => t.displayPath === '~/.zsh_history');
+      assert.equal(zshHistMatches.length, 1, 'ZDOTDIR === homeDir must deduplicate ~/.zsh_history');
+
+      // Scan and verify tailored remediation
+      const result = scanShellHistory({ homeDir: home.dir, env });
+      const zshSessFinding = result.findings.find((f) => f.absolutePath.endsWith('aaaa-bbbb.history'));
+      const zshHistFinding = result.findings.find((f) => f.file === '~/.zsh_history');
+      const bashSessFinding = result.findings.find((f) => f.file === '~/.bash_sessions/1111-2222.history');
+      const bashHistFinding = result.findings.find((f) => f.file === '~/.bash_history');
+
+      assert.ok(zshSessFinding && zshHistFinding && bashSessFinding && bashHistFinding);
+      assert.ok(zshSessFinding.remediation.includes('~/.zsh_sessions/'));
+      assert.ok(zshSessFinding.remediation.includes('~/.zshenv'));
+      assert.ok(zshHistFinding.remediation.includes('~/.zsh_sessions/'));
+      assert.ok(bashSessFinding.remediation.includes('~/.bash_sessions/'));
+      assert.ok(bashSessFinding.remediation.includes('~/.bash_sessions_disable'));
+      assert.ok(bashHistFinding.remediation.includes('~/.bash_sessions/'));
+
+      const serialized = JSON.stringify(result);
+      for (const secret of [zshHistKey, zshSessKey, zdotKey, bashHistKey, bashSessKey, histFileZshKey, envBashSessKey]) {
+        assert.ok(!serialized.includes(secret), 'Must not leak raw shell history secret');
+      }
+
+      // Without session directories, ~/.bash_history and ~/.zsh_history keep generic remediation
+      const plainHome = createTempDir('agent-guard-sh-plain-');
+      try {
+        plainHome.write('.bash_history', `export GROQ_API_KEY=${bashHistKey}\n`);
+        plainHome.write('.zsh_history', `: 1700000001:0;export ANTHROPIC_API_KEY=${zshHistKey}\n`);
+        const plainRes = scanShellHistory({ homeDir: plainHome.dir });
+        assert.equal(plainRes.findings.length, 2);
+        for (const f of plainRes.findings) {
+          assert.ok(
+            f.remediation.includes('Remove the sensitive line from shell history'),
+            `Expected generic remediation without session dirs, got: ${f.remediation}`,
+          );
+        }
+      } finally {
+        plainHome.cleanup();
+      }
+    } finally {
+      home.cleanup();
+      zdotdir.cleanup();
+      bashSessEnv.cleanup();
+      customHistDir.cleanup();
+    }
+  });
+
+  it('emits FILE_LIMIT_REACHED when session history files exceed MAX_ZSH_SESSION_FILES', () => {
+    const home = createTempDir('agent-guard-sh-limit-');
+    try {
+      const total = MAX_ZSH_SESSION_FILES + 3;
+      for (let i = 0; i < total; i++) {
+        home.write(`.zsh_sessions/sess-${String(i).padStart(4, '0')}.history`, 'echo ok\n');
+      }
+      const res = scanShellHistory({ homeDir: home.dir });
+      assert.equal(res.filesScanned, MAX_ZSH_SESSION_FILES);
+      assert.equal(res.filesSkipped, 3);
+      assert.ok(
+        res.warnings.some((w) => w.code === 'FILE_LIMIT_REACHED'),
+        `Expected FILE_LIMIT_REACHED warning, got: ${JSON.stringify(res.warnings)}`,
+      );
+      assert.ok(
+        !res.warnings.some((w) => w.code === 'FILE_TOO_LARGE'),
+        'Session file cap must emit FILE_LIMIT_REACHED, not FILE_TOO_LARGE',
+      );
+    } finally {
+      home.cleanup();
+    }
+  });
+
+  it('reports exact original line numbers on tail-truncated bash, zsh, and fish history files', () => {
+    const home = createTempDir('agent-guard-sh-tail-lines-');
+    try {
+      const bashKey = SYNTHETIC.anthropicKey();
+      const zshKey = SYNTHETIC.bearerToken();
+      const fishKey = SYNTHETIC.githubToken();
+
+      // Unit check parser startLine parameter directly
+      assert.equal(parseBashOrPowerShellHistory('echo a\necho b\n', 42)[1]?.line, 43);
+      assert.equal(parseZshHistory(': 1:0;echo a\\\ncont\n: 2:0;echo b\n', 10)[1]?.line, 12);
+      assert.equal(parseFishHistory('- cmd: echo a\n  when: 1\n- cmd: echo b\n', 20)[1]?.line, 22);
+
+      // Bash: 30 filler lines + secret on line 31 + trailing line 32
+      const bashLines = [
+        ...Array.from({ length: 30 }, (_, i) => `echo bash filler line ${i + 1} ${'padding '.repeat(6)}`),
+        `export ANTHROPIC_API_KEY=${bashKey}`,
+        'echo bash done',
+      ];
+      home.write('.bash_history', bashLines.join('\n') + '\n');
+
+      // Zsh: 30 filler lines + multiline command starting on line 31 (spanning 31-32) + trailing line 33
+      const zshLines = [
+        ...Array.from({ length: 30 }, (_, i) => `: 17000000${String(i).padStart(2, '0')}:0;echo zsh filler ${'padding '.repeat(6)}`),
+        `: 1700000090:0;curl \\`,
+        `-H "Authorization: Bearer ${zshKey}" https://api.example.com`,
+        ': 1700000091:0;echo zsh done',
+      ];
+      home.write('.zsh_history', zshLines.join('\n') + '\n');
+
+      // Fish: 20 cmd+when pairs (40 lines) + secret cmd on line 41 + when on line 42
+      const fishLines: string[] = [];
+      for (let i = 0; i < 20; i++) {
+        fishLines.push(`- cmd: echo fish filler ${i + 1} ${'padding '.repeat(6)}`);
+        fishLines.push(`  when: 17000000${String(i).padStart(2, '0')}`);
+      }
+      fishLines.push(`- cmd: set -x GITHUB_TOKEN ${fishKey}`);
+      fishLines.push('  when: 1700000099');
+      home.write('.local/share/fish/fish_history', fishLines.join('\n') + '\n');
+
+      const res = scanShellHistory({ homeDir: home.dir, maxFileSizeBytes: 512 });
+      const bashFinding = res.findings.find((f) => f.file === '~/.bash_history');
+      const zshFinding = res.findings.find((f) => f.file === '~/.zsh_history');
+      const fishFinding = res.findings.find((f) => f.file === '~/.local/share/fish/fish_history');
+
+      assert.equal(bashFinding?.line, 31, `Expected bash secret on line 31, got ${bashFinding?.line}`);
+      assert.equal(zshFinding?.line, 31, `Expected zsh secret on line 31, got ${zshFinding?.line}`);
+      assert.equal(fishFinding?.line, 41, `Expected fish secret on line 41, got ${fishFinding?.line}`);
+      assert.equal(res.warnings.filter((w) => w.code === 'FILE_TOO_LARGE').length, 3);
+      assert.ok(!JSON.stringify(res).includes(bashKey));
+      assert.ok(!JSON.stringify(res).includes(zshKey));
+      assert.ok(!JSON.stringify(res).includes(fishKey));
+    } finally {
+      home.cleanup();
+    }
+  });
+
+  it('includes shell history in scan({ global: true }) by default and allows opting out via noShellHistory', async () => {
+    const project = createTempDir('agent-guard-glob-sh-proj-');
+    const home = createTempDir('agent-guard-glob-sh-home-');
+    try {
+      const key = SYNTHETIC.anthropicKey();
+      home.write('.bash_history', `export ANTHROPIC_API_KEY=${key}\n`);
+
+      const globalRes = await scan({ targetPath: project.dir, global: true, homeDir: home.dir });
+      assert.equal(globalRes.mode.global, true);
+      assert.equal(globalRes.mode.shellHistory, true);
+      assert.ok(
+        globalRes.findings.some((f) => f.sourceKind === 'shell-history' && f.file === '~/.bash_history'),
+        'Expected scan({ global: true }) to include shell history by default',
+      );
+      assert.ok(!JSON.stringify(globalRes).includes(key));
+
+      const optOutRes = await scan({
+        targetPath: project.dir,
+        global: true,
+        noShellHistory: true,
+        homeDir: home.dir,
+      });
+      assert.equal(optOutRes.mode.global, true);
+      assert.equal(optOutRes.mode.shellHistory, false);
+      assert.equal(
+        optOutRes.findings.filter((f) => f.sourceKind === 'shell-history').length,
+        0,
+        'Expected noShellHistory: true to skip shell history in global scan',
+      );
+    } finally {
+      project.cleanup();
+      home.cleanup();
+    }
+  });
 });
 
 describe('v0.2.0 Claude Code session transcripts (~/.claude/projects/**/*.jsonl)', () => {
@@ -1145,11 +1430,199 @@ describe('v0.2.0 Claude Code session transcripts (~/.claude/projects/**/*.jsonl)
         result.warnings.some((w) => w.code === 'FILE_TOO_LARGE'),
         `Expected FILE_TOO_LARGE warning, got: ${JSON.stringify(result.warnings)}`,
       );
+      const tailFinding = result.findings.find((f) => f.ruleId === 'AG-SEC-001');
+      assert.ok(tailFinding, 'Expected secret in transcript tail to be detected');
+      assert.equal(tailFinding.line, 41, `Expected exact original line 41 in tail, got ${tailFinding.line}`);
       assert.ok(
-        result.findings.some((f) => f.ruleId === 'AG-SEC-001'),
-        'Expected secret in transcript tail to be detected',
+        tailFinding.remediation.includes('cleanupPeriodDays'),
+        `Expected transcript remediation to mention cleanupPeriodDays, got: ${tailFinding.remediation}`,
       );
       assert.ok(!JSON.stringify(result).includes(tailKey));
+    } finally {
+      home.cleanup();
+    }
+  });
+
+  it('streams entire >10 MiB transcript by default and detects a secret on line 1 with cleanupPeriodDays remediation', async () => {
+    const home = createTempDir('agent-guard-transcript-10mb-');
+    try {
+      const line1Key = SYNTHETIC.anthropicKey();
+      const firstLine = JSON.stringify({
+        type: 'user',
+        message: { role: 'user', content: `initial key=${line1Key}` },
+      });
+      // Build > 10.5 MiB of trailing padding lines so any 10 MiB tail cap would miss line 1
+      const padLine = JSON.stringify({
+        type: 'user',
+        message: { role: 'user', content: 'p'.repeat(4000) },
+      });
+      const padCount = Math.ceil((10.5 * 1024 * 1024) / (padLine.length + 1));
+      const filePath = path.join(home.dir, '.claude', 'projects', 'demo', 'huge.jsonl');
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      const fd = fs.openSync(filePath, 'w');
+      try {
+        fs.writeSync(fd, `${firstLine}\n`);
+        const batch = `${padLine}\n`.repeat(100);
+        let remaining = padCount;
+        while (remaining >= 100) {
+          fs.writeSync(fd, batch);
+          remaining -= 100;
+        }
+        if (remaining > 0) {
+          fs.writeSync(fd, `${padLine}\n`.repeat(remaining));
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+
+      assert.ok(fs.statSync(filePath).size > 10 * 1024 * 1024, 'Fixture must exceed 10 MiB');
+
+      const result = await scanClaudeTranscripts({ homeDir: home.dir });
+      assert.equal(result.filesScanned, 1);
+      assert.equal(result.warnings.filter((w) => w.code === 'FILE_TOO_LARGE').length, 0);
+      const found = result.findings.find((f) => f.ruleId === 'AG-SEC-001');
+      assert.ok(found, 'Expected line 1 secret to be found in >10 MiB transcript');
+      assert.equal(found.line, 1);
+      assert.ok(found.remediation.includes('cleanupPeriodDays'));
+      assert.ok(!JSON.stringify(result).includes(line1Key));
+    } finally {
+      home.cleanup();
+    }
+  });
+
+  it('scans >200 transcripts by default and emits FILE_LIMIT_REACHED + filesSkipped when maxFiles is explicitly set', async () => {
+    const home = createTempDir('agent-guard-transcript-205-');
+    try {
+      const totalFiles = 205;
+      for (let i = 0; i < totalFiles; i++) {
+        home.write(
+          `.claude/projects/demo/session-${String(i).padStart(3, '0')}.jsonl`,
+          JSON.stringify({ type: 'user', message: { role: 'user', content: `turn ${i}` } }) + '\n',
+        );
+      }
+
+      // Default: unlimited (no 200-file cap)
+      const unlimited = discoverTranscriptTargets(home.dir);
+      assert.equal(unlimited.targets.length, totalFiles);
+      assert.equal(unlimited.skippedFiles, 0);
+      assert.equal(unlimited.warnings.length, 0);
+
+      // Explicit maxFiles override -> FILE_LIMIT_REACHED + skippedFiles
+      const capped = discoverTranscriptTargets(home.dir, undefined, { maxFiles: 10 });
+      assert.equal(capped.targets.length, 10);
+      assert.equal(capped.skippedFiles, totalFiles - 10);
+      const limitWarn = capped.warnings.find((w) => w.code === 'FILE_LIMIT_REACHED');
+      assert.ok(limitWarn, `Expected FILE_LIMIT_REACHED warning, got: ${JSON.stringify(capped.warnings)}`);
+      assert.ok(
+        limitWarn.message.includes('--max-transcripts all'),
+        `Expected warning to mention --max-transcripts all, got: ${limitWarn.message}`,
+      );
+
+      const scanCapped = await scanClaudeTranscripts({ homeDir: home.dir, maxFiles: 10 });
+      assert.equal(scanCapped.filesScanned, 10);
+      assert.equal(scanCapped.filesSkipped, totalFiles - 10);
+      assert.ok(scanCapped.warnings.some((w) => w.code === 'FILE_LIMIT_REACHED'));
+    } finally {
+      home.cleanup();
+    }
+  });
+
+  it('reports exact line numbers for explicit maxBytesPerFile at exact newline boundary, mid-line, and CRLF', async () => {
+    const home = createTempDir('agent-guard-transcript-tail-exact-');
+    try {
+      const kBoundary = SYNTHETIC.anthropicKey();
+      const kMid = SYNTHETIC.githubToken();
+      const kCrlf = SYNTHETIC.openRouterKey();
+
+      const makeLine = (text: string) =>
+        JSON.stringify({ type: 'user', message: { role: 'user', content: text } });
+
+      // 1. Exact LF newline boundary right before line 6 (which holds kBoundary)
+      const boundaryLines = [
+        makeLine('filler 1'),
+        makeLine('filler 2'),
+        makeLine('filler 3'),
+        makeLine('filler 4'),
+        makeLine('filler 5'),
+        makeLine(`boundary secret=${kBoundary}`),
+        makeLine('tail end'),
+      ];
+      const boundaryContent = boundaryLines.join('\n') + '\n';
+      const boundaryTailBytes = Buffer.byteLength(boundaryLines.slice(5).join('\n') + '\n', 'utf8');
+      home.write('.claude/projects/b/exact.jsonl', boundaryContent);
+
+      const boundaryRes = await scanClaudeTranscripts({
+        homeDir: home.dir,
+        maxBytesPerFile: boundaryTailBytes,
+      });
+      const boundaryFinding = boundaryRes.findings.find((f) => f.file.endsWith('exact.jsonl'));
+      assert.ok(boundaryFinding, 'Expected secret on exact boundary line 6 to NOT be dropped');
+      assert.equal(boundaryFinding.line, 6);
+
+      // 2. Mid-line seek into line 5 (drops partial line 5, keeps line 6 as line 6)
+      const midTailBytes = boundaryTailBytes + 10;
+      const midHome = createTempDir('agent-guard-transcript-tail-mid-');
+      try {
+        const midLines = [
+          makeLine('filler 1'),
+          makeLine('filler 2'),
+          makeLine('filler 3'),
+          makeLine('filler 4'),
+          makeLine('filler 5 long enough for mid-line offset'),
+          makeLine(`mid secret=${kMid}`),
+          makeLine('tail end'),
+        ];
+        const midContent = midLines.join('\n') + '\n';
+        const exactAfter5 = Buffer.byteLength(midLines.slice(5).join('\n') + '\n', 'utf8');
+        midHome.write('.claude/projects/m/mid.jsonl', midContent);
+        const midRes = await scanClaudeTranscripts({
+          homeDir: midHome.dir,
+          maxBytesPerFile: exactAfter5 + 10,
+        });
+        const midFinding = midRes.findings.find((f) => f.file.endsWith('mid.jsonl'));
+        assert.ok(midFinding, 'Expected secret on line 6 after mid-line seek into line 5');
+        assert.equal(midFinding.line, 6);
+        assert.ok(!JSON.stringify(midRes).includes(kMid));
+      } finally {
+        midHome.cleanup();
+      }
+      assert.ok(midTailBytes > 0);
+
+      // 3. CRLF transcript: both exact boundary and split between \r and \n before line 4
+      const crlfHome = createTempDir('agent-guard-transcript-tail-crlf-');
+      try {
+        const crlfLines = [
+          makeLine('crlf filler 1'),
+          makeLine('crlf filler 2'),
+          makeLine('crlf filler 3'),
+          makeLine(`crlf secret=${kCrlf}`),
+          makeLine('crlf tail end'),
+        ];
+        const crlfContent = crlfLines.join('\r\n') + '\r\n';
+        const exactAfter3 = Buffer.byteLength(crlfLines.slice(3).join('\r\n') + '\r\n', 'utf8');
+        crlfHome.write('.claude/projects/c/crlf.jsonl', crlfContent);
+
+        // Exact boundary after \r\n of line 3
+        const crlfExactRes = await scanClaudeTranscripts({
+          homeDir: crlfHome.dir,
+          maxBytesPerFile: exactAfter3,
+        });
+        const crlfExactFinding = crlfExactRes.findings.find((f) => f.file.endsWith('crlf.jsonl'));
+        assert.equal(crlfExactFinding?.line, 4, 'CRLF exact boundary must report line 4');
+
+        // Split right between \r and \n of line 3 (exactAfter3 + 1 bytes from EOF)
+        const crlfSplitRes = await scanClaudeTranscripts({
+          homeDir: crlfHome.dir,
+          maxBytesPerFile: exactAfter3 + 1,
+        });
+        const crlfSplitFinding = crlfSplitRes.findings.find((f) => f.file.endsWith('crlf.jsonl'));
+        assert.equal(crlfSplitFinding?.line, 4, 'CRLF split between CR and LF must report line 4');
+        assert.ok(!JSON.stringify(crlfSplitRes).includes(kCrlf));
+      } finally {
+        crlfHome.cleanup();
+      }
+
+      assert.ok(!JSON.stringify(boundaryRes).includes(kBoundary));
     } finally {
       home.cleanup();
     }

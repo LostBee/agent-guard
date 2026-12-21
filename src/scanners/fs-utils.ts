@@ -4,9 +4,52 @@ import type { SafeReadResult, ScanWarning, WarningCode } from '../types.js';
 
 export const DEFAULT_MAX_FILE_SIZE_BYTES = 1_048_576; // 1 MiB
 export const BINARY_CHECK_BYTES = 8192;
+const NEWLINE_COUNT_CHUNK_BYTES = 65_536; // 64 KiB
 
 export interface SafeReadTailResult extends SafeReadResult {
   truncated?: boolean;
+  startLine?: number;
+}
+
+export function countNewlinesBeforeOffset(
+  fd: number,
+  offset: number,
+): { newlines: number; prevByteIsNewline: boolean } {
+  if (offset <= 0) {
+    return { newlines: 0, prevByteIsNewline: false };
+  }
+
+  const chunkBuf = Buffer.allocUnsafe(Math.min(NEWLINE_COUNT_CHUNK_BYTES, offset));
+  let pos = 0;
+  let newlines = 0;
+  let lastByte = -1;
+
+  while (pos < offset) {
+    const toRead = Math.min(chunkBuf.length, offset - pos);
+    const bytesRead = fs.readSync(fd, chunkBuf, 0, toRead, pos);
+    if (bytesRead <= 0) {
+      break;
+    }
+
+    const view = bytesRead === chunkBuf.length ? chunkBuf : chunkBuf.subarray(0, bytesRead);
+    let idx = 0;
+    while (idx < bytesRead) {
+      const found = view.indexOf(0x0a, idx);
+      if (found === -1) {
+        break;
+      }
+      newlines += 1;
+      idx = found + 1;
+    }
+
+    lastByte = view[bytesRead - 1]!;
+    pos += bytesRead;
+  }
+
+  return {
+    newlines,
+    prevByteIsNewline: lastByte === 0x0a,
+  };
 }
 
 export function createOccurrenceCounter(): (key: string) => number {
@@ -200,7 +243,7 @@ export function safeReadTailTextFile(
 
   if (stat.size <= maxBytes) {
     const res = safeReadTextFile(filePath, maxBytes);
-    return { ...res, truncated: false };
+    return { ...res, truncated: false, startLine: 1 };
   }
 
   let fd: number | undefined;
@@ -238,11 +281,20 @@ export function safeReadTailTextFile(
     }
 
     let rawText = slice.toString('utf8');
-    // Drop potentially partial first line when seeking mid-file
+    let startLine = 1;
+    // Compute accurate 1-based starting line number when seeking mid-file
     if (offset > 0) {
-      const firstNewline = rawText.indexOf('\n');
-      if (firstNewline !== -1) {
-        rawText = rawText.slice(firstNewline + 1);
+      const { newlines, prevByteIsNewline } = countNewlinesBeforeOffset(fd, offset);
+      if (prevByteIsNewline) {
+        startLine = newlines + 1;
+      } else {
+        const firstNewline = rawText.indexOf('\n');
+        if (firstNewline !== -1) {
+          rawText = rawText.slice(firstNewline + 1);
+          startLine = newlines + 2;
+        } else {
+          startLine = newlines + 1;
+        }
       }
     }
 
@@ -255,6 +307,7 @@ export function safeReadTailTextFile(
       eol,
       hadBom,
       truncated: true,
+      startLine,
       warning: makeWarning(
         'FILE_TOO_LARGE',
         filePath,

@@ -92,6 +92,7 @@ export interface Finding {
 export type WarningCode =
   | 'PERMISSION_DENIED'
   | 'FILE_TOO_LARGE'
+  | 'FILE_LIMIT_REACHED'
   | 'BINARY_SKIPPED'
   | 'INVALID_JSON'
   | 'COMMENTS_STRIPPED'
@@ -127,6 +128,7 @@ export interface ScanOptions {
   global?: boolean;
   staged?: boolean;
   shellHistory?: boolean;
+  noShellHistory?: boolean;
   gitHistory?: boolean;
   transcripts?: boolean;
   noTranscripts?: boolean;

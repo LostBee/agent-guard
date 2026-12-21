@@ -446,7 +446,8 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
   const staged = Boolean(options.staged);
   const local = !staged;
   const globalMode = Boolean(options.global);
-  const shellHistory = Boolean(options.shellHistory);
+  const shouldScanShellHistory =
+    !staged && Boolean(options.shellHistory || (options.global && !options.noShellHistory));
   const gitHistory = Boolean(options.gitHistory);
   const shouldScanTranscripts =
     !staged && Boolean(options.transcripts || (options.global && !options.noTranscripts));
@@ -839,8 +840,8 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
     filesSkipped += historyRes.filesSkipped;
   }
 
-  // 5. Shell history scanning (--shell-history)
-  if (shellHistory) {
+  // 5. Shell history scanning (--shell-history, or default with --global)
+  if (shouldScanShellHistory) {
     const shellRes = scanShellHistory({
       homeDir: options.homeDir,
       env: options.env,
@@ -879,7 +880,7 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
       local,
       global: globalMode,
       staged,
-      shellHistory,
+      shellHistory: shouldScanShellHistory,
       gitHistory,
       transcripts: shouldScanTranscripts,
     },
