@@ -590,7 +590,7 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
               ruleName: hyg005.ruleName,
               provider: d.provider || hyg005.provider,
               category: 'config-hygiene',
-              severity: hyg005.severity,
+              severity: d.confidence === 'high' ? hyg005.severity : 'medium',
               confidence: d.confidence,
               file: target.displayPath,
               absolutePath: target.absolutePath,

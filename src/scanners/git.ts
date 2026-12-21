@@ -413,7 +413,7 @@ export function scanGitStaged(
           ruleName: hyg005.ruleName,
           provider: d.provider || hyg005.provider,
           category: 'config-hygiene',
-          severity: hyg005.severity,
+          severity: d.confidence === 'high' ? hyg005.severity : 'medium',
           confidence: d.confidence,
           file: relPath,
           absolutePath: absPath,

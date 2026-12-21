@@ -7,10 +7,14 @@ Offline CLI, Git pre-commit hook, and GitHub Action that detects and automatical
 ## Quick Audit (10 seconds)
 
 ```sh
-# Once published to npm:
-npx agent-guard scan
+# Run directly via npx (zero install):
+npx @lostbee/agent-guard scan
 
-# Until published to npm, run directly from GitHub or a local build:
+# Or install globally:
+npm i -g @lostbee/agent-guard
+agent-guard scan
+
+# Or run directly from GitHub:
 npx github:LostBee/agent-guard scan
 ```
 
@@ -217,7 +221,7 @@ Manages a git `pre-commit` hook that runs `agent-guard scan --staged`. Resolves 
   - `AG-HYG-002`: `.claude/settings.local.json` exists in a git repo and is not gitignored
   - `AG-HYG-003`: Non-example `.env` file tracked in git
   - `AG-HYG-004`: `.env` exists alongside `.claude/` or `.cursor/` without deny/ignore protection
-  - `AG-HYG-005`: Real-looking secret inside `.env.example` / `.env.sample` / `.env.template`
+  - `AG-HYG-005`: Real-looking secret inside `.env.example` / `.env.sample` / `.env.template` (`high` for known provider/structural secret formats; `medium` for generic heuristic matches)
   - `AG-HYG-006`: `~/.codex/auth.json` has overly permissive POSIX file permissions (group/other readable)
 
 ## False-Positive Controls
@@ -234,7 +238,7 @@ Manages a git `pre-commit` hook that runs `agent-guard scan --staged`. Resolves 
 
 - **Inline ignore comment:** Add `agent-guard:ignore` (or `agent-guard-ignore`) anywhere on a line to suppress all detections on that line.
 - **Env var & template references:** Values starting with `$`, `${`, `{{`, `process.env.`, `os.environ`, `import.meta.env`, `Deno.env`, `%...%`, or wrapped in `<...>` are ignored.
-- **Placeholder suppression:** Common placeholders (`example`, `sample`, `dummy`, `fake`, `mock`, `placeholder`, `your-key`, `changeme`, `redacted`, `xxxx`, etc.) and low-entropy tokens are suppressed even when prefixed like a real key.
+- **Placeholder suppression:** Common placeholders (`example`, `sample`, `dummy`, `fake`, `mock`, `placeholder`, `changeme`, `redacted`, `xxxx`, plus word-level signals like `replace`, `insert`, `here`, `your`, `set-me`, etc.), low-entropy tokens, and uniform-case alphabetic kebab/snake-case slugs (for generic rules) are suppressed.
 - **Non-secret formats:** UUIDs, bare 40/64-char hex commit SHAs/digests (for generic rules), Subresource Integrity hashes (`sha256-...`), and `data:` URIs are ignored.
 - **Span deduplication:** When a provider-specific rule and a generic rule match the same span, only the higher-priority match is reported.
 
@@ -242,7 +246,7 @@ Manages a git `pre-commit` hook that runs `agent-guard scan --staged`. Resolves 
 
 Uses the composite action defined in [`action.yml`](action.yml). Available inputs: `path` (default `.`), `fail-on` (default `high`), `sarif-file` (default `''`), and `git-history` (default `'false'`).
 
-Pin security actions to an immutable release tag (`@v0.1.1`) or a full commit SHA rather than a moving branch like `@main`, so upstream branch changes cannot silently alter what executes in CI with access to your repository.
+Pin security actions to an immutable release tag (`@v0.1.2`) or a full commit SHA rather than a moving branch like `@main`, so upstream branch changes cannot silently alter what executes in CI with access to your repository.
 
 ```yaml
 name: agent-guard
@@ -267,7 +271,7 @@ jobs:
         id: guard
         continue-on-error: true
         # Prefer pinning to a full commit SHA in high-security repos
-        uses: LostBee/agent-guard@v0.1.1
+        uses: LostBee/agent-guard@v0.1.2
         with:
           path: '.'
           fail-on: 'high'

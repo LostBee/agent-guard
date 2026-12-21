@@ -513,6 +513,15 @@ describe('manageHook', () => {
       const installed = await manageHook({ targetPath: tmp.dir, action: 'install' });
       assert.equal(installed.status, 'installed');
       assert.ok(installed.hookPath && existsSync(installed.hookPath));
+      const installedContent = readFileSync(installed.hookPath, 'utf8');
+      assert.ok(
+        installedContent.includes('npm i -g @lostbee/agent-guard'),
+        'Hook fallback hint must reference scoped @lostbee/agent-guard package',
+      );
+      assert.ok(
+        !installedContent.includes("npm i -g agent-guard'"),
+        'Hook fallback hint must not reference unscoped agent-guard package',
+      );
 
       const statusAfter = await manageHook({ targetPath: tmp.dir, action: 'status' });
       assert.equal(statusAfter.status, 'installed');

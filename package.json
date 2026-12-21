@@ -1,8 +1,11 @@
 {
-  "name": "agent-guard",
-  "version": "0.1.1",
+  "name": "@lostbee/agent-guard",
+  "version": "0.1.2",
   "description": "Zero-dependency offline CLI, pre-commit hook, and GitHub Action that detects and remediates plaintext secrets leaked in AI coding agent configs (.claude, .cursor, .codex, .windsurf, MCP, .env, shell history).",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "engines": {
     "node": ">=20.0.0"

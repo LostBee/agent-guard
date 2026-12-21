@@ -28,7 +28,7 @@ export const HOOK_BLOCK = [
   'elif command -v npx >/dev/null 2>&1; then',
   '  npx --no-install agent-guard scan --staged || exit $?',
   'else',
-  '  echo "agent-guard: command not found in PATH; install agent-guard or run \'npm i -g agent-guard\'" >&2',
+  '  echo "agent-guard: command not found in PATH; install agent-guard or run \'npm i -g @lostbee/agent-guard\'" >&2',
   '  exit 1',
   'fi',
   HOOK_MARKER_END,

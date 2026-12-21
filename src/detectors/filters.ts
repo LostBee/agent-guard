@@ -29,9 +29,19 @@ const PLACEHOLDER_TERMS: readonly string[] = [
   'your_secret',
   'changeme',
   'change_me',
+  'change-me',
+  'change_this',
+  'change-this',
   'replace_me',
   'replace-me',
+  'replace_with',
+  'replace-with',
+  'set_me',
+  'set-me',
+  'fill_in',
+  'fill-in',
   'insert_here',
+  'insert-here',
   'todo',
   'redacted',
   'masked',
@@ -42,6 +52,21 @@ const PLACEHOLDER_TERMS: readonly string[] = [
   'test_only',
   'not_a_real',
 ];
+
+const PLACEHOLDER_WORDS: ReadonlySet<string> = new Set([
+  'replace',
+  'insert',
+  'paste',
+  'enter',
+  'here',
+  'your',
+  'fixme',
+  'tbd',
+]);
+
+const LOWER_ALPHA_SLUG_RE = /^[a-z]+(?:[-_][a-z]+)+$/;
+const UPPER_ALPHA_SLUG_RE = /^[A-Z]+(?:[-_][A-Z]+)+$/;
+const ALPHA_CAMEL_CANDIDATE_RE = /^[A-Za-z_-]+$/;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const GIT_SHA_OR_HEX_DIGEST_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -83,13 +108,43 @@ export function isEnvVarOrTemplateRef(value: string): boolean {
   return false;
 }
 
-export function containsPlaceholderVocabulary(value: string): boolean {
+export function isUniformCaseWordSlug(value: string): boolean {
+  return LOWER_ALPHA_SLUG_RE.test(value) || UPPER_ALPHA_SLUG_RE.test(value);
+}
+
+export function containsPlaceholderVocabulary(
+  value: string,
+  options?: { isProviderSpecific?: boolean },
+): boolean {
   const lower = value.toLowerCase();
   for (const term of PLACEHOLDER_TERMS) {
     if (lower.includes(term)) {
       return true;
     }
   }
+
+  // Word-level placeholder signals on explicit delimiter boundaries
+  const words = lower.split(/[-_.\s:/]+/);
+  for (const word of words) {
+    if (word.length > 0 && PLACEHOLDER_WORDS.has(word)) {
+      return true;
+    }
+  }
+
+  // For non-provider-specific purely alphabetic values (no digits/symbols),
+  // also check camelCase words (e.g. "replaceWithOpenrouterKey", "yourApiKey").
+  if (!options?.isProviderSpecific && ALPHA_CAMEL_CANDIDATE_RE.test(value)) {
+    const camelWords = value
+      .replace(/([a-z])([A-Z])/g, '$1-$2')
+      .toLowerCase()
+      .split(/[-_]+/);
+    for (const word of camelWords) {
+      if (word.length > 0 && PLACEHOLDER_WORDS.has(word)) {
+        return true;
+      }
+    }
+  }
+
   return false;
 }
 
@@ -137,7 +192,13 @@ export function isLikelyFalsePositive(
   }
 
   // 4. Placeholder vocabulary (applies even to provider-prefixed tokens!)
-  if (containsPlaceholderVocabulary(trimmed)) {
+  if (containsPlaceholderVocabulary(trimmed, { isProviderSpecific: options?.isProviderSpecific })) {
+    return true;
+  }
+
+  // 4b. Uniform-case alphabetic kebab/snake-case slugs (e.g. "replace-with-openrouter-key",
+  // "GENERATE_RANDOM_STRING") are not random credentials for generic/heuristic detectors.
+  if (!options?.isProviderSpecific && isUniformCaseWordSlug(trimmed)) {
     return true;
   }
 

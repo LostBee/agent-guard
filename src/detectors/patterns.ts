@@ -1,6 +1,11 @@
 import type { Confidence, DetectContext, RuleDefinition, Severity, SourceKind } from '../types.js';
 import { isHexString, shannonEntropy } from './entropy.js';
-import { hasInlineIgnore, isEnvVarOrTemplateRef, isLikelyFalsePositive } from './filters.js';
+import {
+  containsPlaceholderVocabulary,
+  hasInlineIgnore,
+  isEnvVarOrTemplateRef,
+  isLikelyFalsePositive,
+} from './filters.js';
 
 export interface SecretMatch {
   start: number; // 0-based inclusive
@@ -122,6 +127,9 @@ function isObviousDbPasswordPlaceholder(pass: string): boolean {
   if (/^\*+$/.test(trimmed) || trimmed.includes('...')) {
     return true;
   }
+  if (containsPlaceholderVocabulary(trimmed, { isProviderSpecific: true })) {
+    return true;
+  }
   const lower = trimmed.toLowerCase();
   for (const term of OBVIOUS_DB_PLACEHOLDER_TERMS) {
     if (lower.includes(term)) {
@@ -167,11 +175,14 @@ const BENIGN_KEY_SUFFIX_RE =
 const BENIGN_KEY_CAMEL_SUFFIX_RE =
   /(?:Url|Uri|Endpoint|Path|File|Dir|Directory|Name|Ref|Env|Var|Variable|Header|Type|Format|Length|Len|Count|Timeout|Ttl|Expiry|Expires|Label|Prompt|Hint|Desc|Description|Placeholder|Pattern|Regex|Schema|Field|Column|Prefix|Suffix|Version|Mode|Alg|Algorithm|Issuer|Audience|Scope|Scopes|Enabled|Disabled|Required|Optional|Provider|Driver|Strategy|Policy)$/;
 
-const NON_SECRET_KEY_WORDS_RE = /(?:tokenizer|max[_-]?tokens|num[_-]?tokens|token[_-]?count)/i;
+const NON_SECRET_KEY_WORDS_RE =
+  /(?:tokenizer|(?:max|min|num|total|input|output|prompt|completion|context|cached|estimated|used|remaining|avg|average|billable|reasoning)[_-]?tokens(?:$|[^A-Za-z])|tokens?[_-]?(?:count|limit|budget|usage|used|estimate|estimated|remaining|per[_-]?(?:sec|second|min|minute)))/i;
 
 const URL_OR_PATH_VALUE_RE = /^(?:https?:\/\/|mailto:|\/|\.\/|\.\.\/|[A-Za-z]:\\)/i;
-const DOTTED_IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+$/;
-const SOURCE_CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|rb|php|cs|cpp|c|swift|kt)$/i;
+const DOTTED_IDENTIFIER_RE =
+  /^[A-Za-z_$][A-Za-z0-9_$]*(?:(?:\?\.|!\.|\.|::|->)[A-Za-z_$][A-Za-z0-9_$]*)+$/;
+const SOURCE_CODE_EXT_RE =
+  /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|astro|vue|svelte|mdx|py|go|rs|java|rb|php|cs|cpp|cc|cxx|c|h|hpp|swift|kt|kts|scala|dart|ex|exs|lua|zig)$/i;
 const TEMPLATE_INTERP_RE = /\$\{[^}]+\}/;
 
 export function deriveEnvVarName(rawKey: string, fallback = 'API_TOKEN'): string {

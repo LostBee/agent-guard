@@ -321,8 +321,49 @@ describe('Git hygiene and .env behavior', () => {
       assert.ok(drift.missingInEnv.includes('ONLY_IN_EXAMPLE'));
 
       const result = await scan({ targetPath: tmp.dir });
-      assert.ok(result.findings.some((f) => f.ruleId === 'AG-HYG-005'));
+      const hyg005 = result.findings.find((f) => f.ruleId === 'AG-HYG-005');
+      assert.ok(hyg005, 'Expected AG-HYG-005 finding');
+      assert.equal(hyg005.severity, 'high', 'Known provider key in .env.example should stay high severity');
       assert.ok(!JSON.stringify(result).includes(leaked));
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it('keeps AG-HYG-005 medium for generic heuristic secrets and silent for replace-* placeholders in .env.example', async () => {
+    const tmp = createTempDir();
+    try {
+      initGitRepo(tmp.dir);
+      const genericSecret = SYNTHETIC.genericSecret();
+      const openRouterKey = SYNTHETIC.openRouterKey();
+
+      tmp.write(
+        '.env.example',
+        sampleEnvFile({
+          TDB_OPENROUTER_API_KEY: 'replace-with-openrouter-key',
+          ALT_OPENROUTER_KEY: 'openrouter-key-goes-here',
+          GENERIC_API_KEY: genericSecret,
+          REAL_OPENROUTER_API_KEY: openRouterKey,
+        }),
+      );
+      runGit(tmp.dir, ['add', '.env.example']);
+
+      for (const staged of [false, true]) {
+        const result = await scan({ targetPath: tmp.dir, staged });
+        const hyg005 = result.findings.filter((f) => f.ruleId === 'AG-HYG-005');
+        assert.equal(
+          hyg005.length,
+          2,
+          `Expected exactly 2 AG-HYG-005 findings (staged=${staged}), got: ${JSON.stringify(hyg005)}`,
+        );
+
+        const providerFinding = hyg005.find((f) => f.line === 4);
+        const genericFinding = hyg005.find((f) => f.line === 3);
+        assert.equal(providerFinding?.severity, 'high', 'Known provider format in .env.example must be high');
+        assert.equal(genericFinding?.severity, 'medium', 'Generic heuristic match in .env.example must be medium');
+        assert.ok(!JSON.stringify(result).includes(genericSecret));
+        assert.ok(!JSON.stringify(result).includes(openRouterKey));
+      }
     } finally {
       tmp.cleanup();
     }
@@ -774,19 +815,36 @@ describe('v0.2 security & audit regressions (scanners)', () => {
     }
   });
 
-  it('--all-files finds secrets in source files outside AI configs', async () => {
+  it('--all-files finds secrets in source files outside AI configs without flagging .astro optional chaining', async () => {
     const tmp = createTempDir();
     try {
+      initGitRepo(tmp.dir);
       const key = SYNTHETIC.openRouterKey();
       tmp.write('src/app.ts', `export const key = "${key}";\n`);
+      tmp.write(
+        'src/components/ContextScalingAnatomy.astro',
+        '---\nconst tokens = doc.variants?.L?.estimated_tokens;\n---\n<div>{tokens}</div>\n',
+      );
+      runGit(tmp.dir, ['add', 'src/components/ContextScalingAnatomy.astro']);
 
       const defaultScan = await scan({ targetPath: tmp.dir });
-      assert.equal(defaultScan.findings.length, 0, 'Default scan should skip src/app.ts');
+      assert.equal(defaultScan.findings.length, 0, 'Default scan should skip src/app.ts and .astro');
+
+      const stagedScan = await scan({ targetPath: tmp.dir, staged: true });
+      assert.equal(
+        stagedScan.findings.length,
+        0,
+        `Staged .astro expression must produce 0 findings, got: ${JSON.stringify(stagedScan.findings)}`,
+      );
 
       const allScan = await scan({ targetPath: tmp.dir, allFiles: true });
       assert.ok(
         allScan.findings.some((f) => f.file === 'src/app.ts' && f.ruleId === 'AG-SEC-022'),
         'Expected --all-files to detect secret in src/app.ts',
+      );
+      assert.ok(
+        !allScan.findings.some((f) => f.file.endsWith('ContextScalingAnatomy.astro')),
+        'Expected --all-files not to flag optional chaining in .astro',
       );
       assert.ok(!JSON.stringify(allScan).includes(key));
     } finally {

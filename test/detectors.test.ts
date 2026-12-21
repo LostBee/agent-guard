@@ -387,6 +387,87 @@ describe('False-positive suppression', () => {
       'Expected AG-SEC-021 for unquoted literal in .env',
     );
   });
+
+  it('suppresses word-level placeholders and uniform-case alpha slugs while still catching real keys', () => {
+    const envCtx: DetectContext = {
+      filePath: '.env.example',
+      sourceKind: 'env-file',
+      isExampleFile: true,
+    };
+    const placeholders = [
+      'TDB_OPENROUTER_API_KEY=replace-with-openrouter-key',
+      'TDB_OPENROUTER_API_KEY=openrouter-key-goes-here',
+      'TDB_OPENROUTER_API_KEY=your-openrouter-key',
+      'TDB_OPENROUTER_API_KEY=your-openrouter-api-key-here',
+      'TDB_OPENROUTER_API_KEY=set-me',
+      'TDB_OPENROUTER_API_KEY=set-me-to-openrouter-key',
+      'TDB_OPENROUTER_API_KEY=replace-with-v2-key',
+      'TDB_OPENROUTER_API_KEY=REPLACE_WITH_OPENROUTER_KEY',
+      'TDB_OPENROUTER_API_KEY=replaceWithOpenrouterKey',
+      'TDB_OPENROUTER_API_KEY=insert-openrouter-api-key-here',
+      'TDB_OPENROUTER_API_KEY=paste-client-secret-from-dashboard',
+      'AUTH_SECRET=generate-a-random-string',
+      'AUTH_SECRET=CONFIGURE_SECRET_IN_VAULT',
+      'DATABASE_URL=postgres://admin:replace-with-db-pass@prod.rds.amazonaws.com/app',
+    ];
+    for (const line of placeholders) {
+      const found = detectSecretsInLine(line, 2, envCtx);
+      assert.equal(found.length, 0, `Expected 0 detections for placeholder: ${line}`);
+    }
+
+    const realOpenRouter = detectSecretsInLine(
+      `TDB_OPENROUTER_API_KEY=${SYNTHETIC.openRouterKey()}`,
+      2,
+      envCtx,
+    );
+    assert.ok(
+      realOpenRouter.some((d) => d.ruleId === 'AG-SEC-022'),
+      'Real OpenRouter key must still be detected',
+    );
+
+    const realGeneric = detectSecretsInLine(
+      `TDB_OPENROUTER_API_KEY=${SYNTHETIC.genericSecret()}`,
+      2,
+      envCtx,
+    );
+    assert.ok(
+      realGeneric.some((d) => d.ruleId === 'AG-SEC-021'),
+      'Real high-entropy generic secret must still be detected',
+    );
+  });
+
+  it('suppresses optional chaining, .astro/.vue/.svelte expressions, and LLM token metrics', () => {
+    const astroCtx: DetectContext = {
+      filePath: 'src/components/ContextScalingAnatomy.astro',
+      sourceKind: 'other',
+    };
+    const unknownExtCtx: DetectContext = {
+      filePath: 'docs/notes.txt',
+      sourceKind: 'other',
+    };
+
+    const benignLines: Array<{ line: string; ctx: DetectContext }> = [
+      { line: 'const tokens = doc.variants?.L?.estimated_tokens;', ctx: astroCtx },
+      { line: 'const api_token = doc.variants?.L?.estimated_tokens;', ctx: astroCtx },
+      { line: 'estimated_tokens: doc.variants?.L?.estimated_tokens', ctx: astroCtx },
+      { line: 'api_token = doc.variants?.L?.estimated_tokens', ctx: unknownExtCtx },
+      { line: 'estimated_tokens = "aB9cD2eF7gH4jK8mN3pQ6rS5tU1v"', ctx: astroCtx },
+      { line: 'prompt_tokens = "aB9cD2eF7gH4jK8mN3pQ6rS5tU1v"', ctx: astroCtx },
+      { line: 'token_budget = "aB9cD2eF7gH4jK8mN3pQ6rS5tU1v"', ctx: astroCtx },
+    ];
+    for (const tc of benignLines) {
+      const found = detectSecretsInLine(tc.line, 88, tc.ctx);
+      assert.equal(found.length, 0, `Expected 0 detections for: ${tc.line}`);
+    }
+
+    // Quoted secret in .astro must still be caught
+    const secret = SYNTHETIC.genericSecret();
+    const quotedAstro = detectSecretsInLine(`const api_token = "${secret}";`, 88, astroCtx);
+    assert.ok(
+      quotedAstro.some((d) => d.ruleId === 'AG-SEC-021'),
+      'Expected AG-SEC-021 for quoted secret literal in .astro',
+    );
+  });
 });
 
 describe('Overlapping-span deduplication', () => {
