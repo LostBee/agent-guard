@@ -50,11 +50,235 @@ function compareFindings(a: Finding, b: Finding): number {
   return a.ruleId.localeCompare(b.ruleId);
 }
 
+type CollapsibleSourceKind = 'shell-history' | 'claude-transcript';
+
+const COLLAPSED_SECTION_LABEL: Readonly<Record<CollapsibleSourceKind, string>> = {
+  'shell-history': 'Shell history (repeated across files)',
+  'claude-transcript': 'Claude session transcripts (repeated across files)',
+};
+
+const SHELL_SESSION_DIR_RE = /(?:^|\/)\.(?:zsh|bash)_sessions\//i;
+const SHELL_SESSION_FILE_RE = /\.history(?:new)?$/i;
+const SHELL_SESSION_REMEDIATION_RE = /\.(?:zsh|bash)_sessions|SHELL_SESSION_HISTORY/i;
+const TRANSCRIPT_SUBAGENT_RE = /(?:^|\/)subagents\//i;
+const ALL_STARS_RE = /^\*+$/;
+
+interface DisplayFinding {
+  finding: Finding;
+  remediation: string;
+  collapsedFileCount?: number;
+}
+
+interface DisplaySection {
+  label: string;
+  items: DisplayFinding[];
+  maxRank: number;
+}
+
+function isCollapsibleSourceKind(
+  sourceKind: Finding['sourceKind'],
+): sourceKind is CollapsibleSourceKind {
+  return sourceKind === 'shell-history' || sourceKind === 'claude-transcript';
+}
+
+function getCollapseGroupKey(finding: Finding): string {
+  const base = `${finding.sourceKind}\0${finding.ruleId}\0${finding.maskedMatch}`;
+  if (!finding.maskedMatch || ALL_STARS_RE.test(finding.maskedMatch)) {
+    return `${base}\0${finding.maskedSnippet}`;
+  }
+  return base;
+}
+
+function isShellSessionFile(file: string): boolean {
+  const normalized = file.replace(/\\/g, '/');
+  return SHELL_SESSION_DIR_RE.test(normalized) || SHELL_SESSION_FILE_RE.test(normalized);
+}
+
+function isSubagentTranscriptFile(file: string): boolean {
+  const normalized = file.replace(/\\/g, '/');
+  return TRANSCRIPT_SUBAGENT_RE.test(normalized);
+}
+
+function compareRepresentativeCandidates(
+  sourceKind: CollapsibleSourceKind,
+  a: Finding,
+  b: Finding,
+): number {
+  const aDeprioritized =
+    sourceKind === 'shell-history'
+      ? isShellSessionFile(a.file)
+      : isSubagentTranscriptFile(a.file);
+  const bDeprioritized =
+    sourceKind === 'shell-history'
+      ? isShellSessionFile(b.file)
+      : isSubagentTranscriptFile(b.file);
+  if (aDeprioritized !== bDeprioritized) {
+    return aDeprioritized ? 1 : -1;
+  }
+  const sevDiff = SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity];
+  if (sevDiff !== 0) {
+    return sevDiff;
+  }
+  const fileDiff = a.file.localeCompare(b.file);
+  if (fileDiff !== 0) {
+    return fileDiff;
+  }
+  if (a.line !== b.line) {
+    return a.line - b.line;
+  }
+  return a.column - b.column;
+}
+
+function resolveGroupedRemediation(
+  sourceKind: CollapsibleSourceKind,
+  rep: Finding,
+  candidates: readonly Finding[],
+): string {
+  if (sourceKind !== 'shell-history') {
+    return rep.remediation;
+  }
+
+  const withSessionRemediation = candidates.find(
+    (f) => f.remediation && SHELL_SESSION_REMEDIATION_RE.test(f.remediation),
+  );
+  if (withSessionRemediation) {
+    return withSessionRemediation.remediation;
+  }
+
+  const fromSessionDir = candidates.find(
+    (f) => f.remediation && SHELL_SESSION_DIR_RE.test(f.file.replace(/\\/g, '/')),
+  );
+  if (fromSessionDir) {
+    return fromSessionDir.remediation;
+  }
+
+  return rep.remediation;
+}
+
+function compareCollapsedDisplayFindings(a: DisplayFinding, b: DisplayFinding): number {
+  const base = compareFindings(a.finding, b.finding);
+  if (base !== 0) {
+    return base;
+  }
+  const fileDiff = a.finding.file.localeCompare(b.finding.file);
+  if (fileDiff !== 0) {
+    return fileDiff;
+  }
+  return a.finding.maskedMatch.localeCompare(b.finding.maskedMatch);
+}
+
+function buildDisplaySections(findings: readonly Finding[]): {
+  sections: DisplaySection[];
+  hasCollapsedGroups: boolean;
+} {
+  const perFile = new Map<string, DisplayFinding[]>();
+  const collapsibleBuckets = new Map<
+    string,
+    { sourceKind: CollapsibleSourceKind; findings: Finding[] }
+  >();
+
+  const pushPerFile = (finding: Finding): void => {
+    const entry: DisplayFinding = { finding, remediation: finding.remediation };
+    const list = perFile.get(finding.file);
+    if (list) {
+      list.push(entry);
+    } else {
+      perFile.set(finding.file, [entry]);
+    }
+  };
+
+  for (const finding of findings) {
+    if (isCollapsibleSourceKind(finding.sourceKind)) {
+      const key = getCollapseGroupKey(finding);
+      const bucket = collapsibleBuckets.get(key);
+      if (bucket) {
+        bucket.findings.push(finding);
+      } else {
+        collapsibleBuckets.set(key, {
+          sourceKind: finding.sourceKind,
+          findings: [finding],
+        });
+      }
+    } else {
+      pushPerFile(finding);
+    }
+  }
+
+  let hasCollapsedGroups = false;
+  const collapsedByKind = new Map<CollapsibleSourceKind, DisplayFinding[]>();
+
+  for (const bucket of collapsibleBuckets.values()) {
+    const uniqueFiles = new Set(bucket.findings.map((f) => f.file));
+    if (uniqueFiles.size < 2) {
+      for (const finding of bucket.findings) {
+        pushPerFile(finding);
+      }
+      continue;
+    }
+
+    hasCollapsedGroups = true;
+    const sortedCandidates = [...bucket.findings].sort((a, b) =>
+      compareRepresentativeCandidates(bucket.sourceKind, a, b),
+    );
+    const rep = sortedCandidates[0]!;
+    const remediation = resolveGroupedRemediation(bucket.sourceKind, rep, sortedCandidates);
+    const entry: DisplayFinding = {
+      finding: rep,
+      remediation,
+      collapsedFileCount: uniqueFiles.size,
+    };
+
+    const list = collapsedByKind.get(bucket.sourceKind);
+    if (list) {
+      list.push(entry);
+    } else {
+      collapsedByKind.set(bucket.sourceKind, [entry]);
+    }
+  }
+
+  const sections: DisplaySection[] = [];
+
+  for (const [file, items] of perFile.entries()) {
+    items.sort((a, b) => compareFindings(a.finding, b.finding));
+    const maxRank = items[0] ? SEVERITY_RANK[items[0].finding.severity] : 0;
+    sections.push({ label: file, items, maxRank });
+  }
+
+  for (const [sourceKind, items] of collapsedByKind.entries()) {
+    items.sort(compareCollapsedDisplayFindings);
+    const maxRank = items[0] ? SEVERITY_RANK[items[0].finding.severity] : 0;
+    sections.push({ label: COLLAPSED_SECTION_LABEL[sourceKind], items, maxRank });
+  }
+
+  sections.sort((a, b) => {
+    if (b.maxRank !== a.maxRank) {
+      return b.maxRank - a.maxRank;
+    }
+    return a.label.localeCompare(b.label);
+  });
+
+  return { sections, hasCollapsedGroups };
+}
+
+function formatShellHistoryTip(
+  result: ScanResult,
+  quiet: boolean,
+  palette: Palette,
+): string | undefined {
+  if (quiet || !result.mode.global || result.mode.shellHistory) {
+    return undefined;
+  }
+  return palette.cyan(
+    'Tip: pass --shell-history to also audit Bash, Zsh (~/.zsh_sessions, ~/.bash_sessions), Fish, and PowerShell history.',
+  );
+}
+
 function formatWarningBadge(code: ScanWarning['code'], palette: Palette): string {
-  switch (code) {
+  switch (code as string) {
     case 'GIT_ERROR':
       return palette.bold(palette.red(`[${code}]`));
     case 'COMMENTS_STRIPPED':
+    case 'FILE_LIMIT_REACHED':
       return palette.yellow(`[${code}]`);
     default:
       return palette.dim(`[${code}]`);
@@ -160,47 +384,35 @@ export function formatScanTerminal(
     if (visibleWarnings.length > 0) {
       lines.push(...formatWarnings(visibleWarnings, palette));
     }
+    const shellHistoryTip = formatShellHistoryTip(result, quiet, palette);
+    if (shellHistoryTip) {
+      lines.push(shellHistoryTip);
+    }
     return `${lines.join('\n')}\n`;
   }
 
-  const grouped = new Map<string, Finding[]>();
-  for (const finding of result.findings) {
-    const list = grouped.get(finding.file);
-    if (list) {
-      list.push(finding);
-    } else {
-      grouped.set(finding.file, [finding]);
-    }
-  }
+  const { sections, hasCollapsedGroups } = buildDisplaySections(result.findings);
 
-  const sortedGroups = Array.from(grouped.entries()).map(([file, items]) => {
-    items.sort(compareFindings);
-    const maxRank = items[0] ? SEVERITY_RANK[items[0].severity] : 0;
-    return { file, items, maxRank };
-  });
-
-  sortedGroups.sort((a, b) => {
-    if (b.maxRank !== a.maxRank) {
-      return b.maxRank - a.maxRank;
-    }
-    return a.file.localeCompare(b.file);
-  });
-
-  for (let g = 0; g < sortedGroups.length; g += 1) {
-    const group = sortedGroups[g];
+  for (let g = 0; g < sections.length; g += 1) {
+    const group = sections[g];
     if (!group) {
       continue;
     }
-    lines.push(palette.bold(group.file));
+    lines.push(palette.bold(group.label));
 
-    for (const finding of group.items) {
+    for (const entry of group.items) {
+      const { finding, remediation, collapsedFileCount } = entry;
       const badge = formatSeverityBadge(finding.severity, palette);
       const loc = palette.dim(formatLocation(finding));
       const ruleId = palette.cyan(finding.ruleId.padEnd(11, ' '));
       const commitTag = finding.gitCommit
         ? ` ${palette.dim(`[commit ${finding.gitCommit}]`)}`
         : '';
-      lines.push(`  ${badge}  ${loc}${ruleId} ${finding.message}${commitTag}`);
+      const headlineMessage =
+        collapsedFileCount !== undefined
+          ? `${finding.message.replace(/\.$/, '')} ${palette.dim(`— in ${collapsedFileCount} files (${finding.file}, +${collapsedFileCount - 1} more)`)}`
+          : finding.message;
+      lines.push(`  ${badge}  ${loc}${ruleId} ${headlineMessage}${commitTag}`);
 
       if (finding.maskedMatch) {
         lines.push(`            ${palette.dim('Match:')}  ${palette.yellow(finding.maskedMatch)}`);
@@ -208,16 +420,16 @@ export function formatScanTerminal(
       if (finding.maskedSnippet) {
         lines.push(`            ${palette.dim('Line:')}   ${palette.dim(finding.maskedSnippet)}`);
       }
-      if (finding.remediation) {
+      if (remediation) {
         const autoTag =
-          finding.autoFixable && !finding.remediation.includes('agent-guard fix')
+          finding.autoFixable && !remediation.includes('agent-guard fix')
             ? ' (auto-fixable via `agent-guard fix`)'
             : '';
-        lines.push(`            ${palette.dim('Fix:')}    ${finding.remediation}${palette.green(autoTag)}`);
+        lines.push(`            ${palette.dim('Fix:')}    ${remediation}${palette.green(autoTag)}`);
       }
     }
 
-    if (g < sortedGroups.length - 1) {
+    if (g < sections.length - 1) {
       lines.push('');
     }
   }
@@ -236,6 +448,14 @@ export function formatScanTerminal(
   const summaryLine = `Found ${total} ${pluralize(total, 'issue')} (${bySeverity.critical} critical, ${bySeverity.high} high, ${bySeverity.medium} medium, ${bySeverity.low} low) across ${filesScanned} ${pluralize(filesScanned, 'file')} in ${durationMs}ms.`;
   lines.push(palette.bold(summaryLine));
 
+  if (!quiet && hasCollapsedGroups) {
+    lines.push(
+      palette.dim(
+        'Note: Repeated findings across multiple shell-history/transcript files were grouped above (pass --json for every file location).',
+      ),
+    );
+  }
+
   if (!quiet && autoFixableCount > 0) {
     const verb = autoFixableCount === 1 ? 'issue is' : 'issues are';
     lines.push(
@@ -245,12 +465,9 @@ export function formatScanTerminal(
     );
   }
 
-  if (!quiet && result.mode.global && !result.mode.shellHistory) {
-    lines.push(
-      palette.cyan(
-        'Tip: pass --shell-history to also audit Bash, Zsh (~/.zsh_sessions), Fish, and PowerShell history.',
-      ),
-    );
+  const shellHistoryTip = formatShellHistoryTip(result, quiet, palette);
+  if (shellHistoryTip) {
+    lines.push(shellHistoryTip);
   }
 
   return `${lines.join('\n')}\n`;
