@@ -106,7 +106,7 @@ AI coding agents introduce credential leak surfaces that standard git-only secre
 1. **Approval allowlist persistence ([#113150](https://github.com/anthropics/claude-code/issues/113150), [#5544](https://github.com/anthropics/claude-code/issues/5544), [#13106](https://github.com/anthropics/claude-code/issues/13106)):** Clicking "Yes, and don't ask again" on a command that contains an inline key (`curl -H "x-api-key: ..."`, `ANTHROPIC_API_KEY=... npm test`) writes the raw command string into `.claude/settings.local.json` under `permissions.allow`.
 2. **Hardcoded MCP configs:** `.mcp.json`, `.claude/mcp.json`, `~/.claude.json`, `.cursor/mcp.json`, `.windsurf/mcp.json`, `.vscode/mcp.json`, and `claude_desktop_config.json` routinely store literal tokens inside `mcpServers.*.env`, `args`, `headers`, or `url` instead of environment variable references (`${VAR}` or `${env:VAR}`).
 3. **`.gitignore` does not stop local agent reads:** Putting `.env` in `.gitignore` keeps it out of commits, not out of the context window. Without explicit deny/ignore rules in `.claude/settings.json`, `.cursorignore`, or `.codeiumignore`, agents can still read `.env` files directly off disk.
-4. **Shell history credential leaks:** One-off CLI flags (`--token`, `--api-key`, `Authorization: Bearer ...`) persist in Bash, Zsh (including `~/.zsh_history` and macOS Apple Terminal's per-session `~/.zsh_sessions/` files), Fish, and Windows PowerShell `PSReadLine` history files outside any repository.
+4. **Shell history credential leaks:** One-off CLI flags (`--token`, `--api-key`, `Authorization: Bearer ...`) persist in Bash (including macOS Apple Terminal's `~/.bash_sessions/` files), Zsh (including `$ZDOTDIR/.zsh_history` / `~/.zsh_history` and macOS Apple Terminal's per-session `~/.zsh_sessions/` files), Fish, and Windows PowerShell `PSReadLine` history files outside any repository.
 5. **Claude Code session transcripts (`~/.claude/projects/**/*.jsonl`, [`#95680`](https://github.com/anthropics/claude-code/issues/95680)):** Keys pasted into chat or returned by tool calls persist in plaintext JSONL transcript files and reload on session resume.
 
 ## How It Compares
@@ -121,7 +121,7 @@ AI coding agents introduce credential leak surfaces that standard git-only secre
 | Detects missing agent `.env` deny rules | Yes (`AG-HYG-004`) | No | No |
 | Automated remediation (out-of-tree backups, tool-aware `${VAR}` / `${env:VAR}`) | Yes (`fix`) | No | No |
 | Proactive agent guardrails (`.claude`, `.cursor`, `.windsurf`, `.codex`) | Yes (`harden`) | No | No |
-| Shell history scanning (Bash/Zsh/`~/.zsh_sessions/`/Fish/PowerShell) | Yes (`--shell-history`) | No | No |
+| Shell history scanning (Bash/`~/.bash_sessions/`/Zsh/`~/.zsh_sessions/`/Fish/PowerShell) | Yes (`--shell-history` / `--global`) | No | No |
 | Claude Code session transcripts (`~/.claude/projects/**/*.jsonl`) | Yes (`--transcripts` / `--global`) | No | No |
 | Broad enterprise rule catalog & live verification | 23 secret + 8 config/hygiene rules, offline only | Hundreds of rules; TruffleHog supports live verification | N/A |
 
@@ -143,12 +143,14 @@ By default, `scan` targets AI agent configs and `.env` files for fast, low-noise
 
 | Flag | Description |
 | :--- | :--- |
-| `-g, --global` | Also scan global user configs (`~/.claude`, `~/.claude.json`, `~/.cursor`, `~/.codex`, `~/.windsurf`, Claude Desktop); also streams Claude Code session transcripts (`~/.claude/projects/**/*.jsonl`) unless `--no-transcripts` is set |
-| `--transcripts` | Scan Claude Code session transcripts (`~/.claude/projects/**/*.jsonl`) standalone. Mutually exclusive with `--no-transcripts` |
+| `-g, --global` | Also scan global user configs (`~/.claude`, `~/.claude.json`, `~/.cursor`, `~/.codex`, `~/.windsurf`, Claude Desktop), Claude Code session transcripts (`~/.claude/projects/**/*.jsonl`, unless `--no-transcripts`), and shell history (unless `--no-shell-history`) |
+| `--transcripts` | Scan Claude Code session transcripts (`~/.claude/projects/**/*.jsonl`) alongside the local scan without requiring `--global`. Mutually exclusive with `--no-transcripts` and `--staged` |
 | `--no-transcripts` | Skip Claude Code session transcripts during `--global`. Mutually exclusive with `--transcripts` |
+| `--max-transcripts <n\|all>` | Limit Claude Code session transcripts scanned to the `<n>` most recent files, or `all` for no limit (default: `all`) |
 | `--staged` | Scan all git staged files from the index (used by pre-commit hooks) |
 | `--all-files` | Scan all non-binary repository files instead of only AI agent configs & `.env` files |
-| `--shell-history` | Also scan Bash, Zsh (including macOS `~/.zsh_sessions/*.history` / `*.historynew` and `$SHELL_SESSION_DIR`), Fish, and PowerShell `PSReadLine` history (reads last 1 MiB tail for large files, deduped per file) |
+| `--shell-history` | Also scan Bash (including macOS `~/.bash_sessions/*.history` / `*.historynew`), Zsh (`$ZDOTDIR/.zsh_history` / `~/.zsh_history`, plus macOS `~/.zsh_sessions/*.history` / `*.historynew` and `$SHELL_SESSION_DIR`), Fish, and PowerShell `PSReadLine` history (reads last 1 MiB tail for large files, deduped per file; repeated secrets across files are grouped in terminal output while `--json` and `--sarif` retain every per-file finding) |
+| `--no-shell-history` | Skip shell history scanning during `--global`. Mutually exclusive with `--shell-history` |
 | `--git-history` | Also scan recent git commits touching AI config and `.env` files |
 | `--max-commits <n>` | Max commits for `--git-history` (default: `50`) |
 | `--json` | Output structured JSON (`ScanResult`). Mutually exclusive with `--sarif` |
@@ -210,11 +212,11 @@ Manages a git `pre-commit` hook that runs `agent-guard scan --staged`. Resolves 
   - Git-tracked `.env` files trigger `AG-HYG-003` (`critical`) and are scanned line by line.
   - `.env.example` / `.env.sample` / `.env.template` are scanned for real-looking values (`AG-HYG-005`).
 - **Full repository (`--all-files`):** Scans all non-binary files in the repository in addition to AI-config and `.env` checks.
-- **Global (`--global`):** `~/.claude/settings.json`, `~/.claude/settings.local.json`, `~/.claude.json` (including `projects.*.mcpServers`), `~/.cursor/mcp.json`, `~/.cursor/settings.json`, `~/.codex/config.toml`, `~/.codex/auth.json` (checked for permissive POSIX modes via `AG-HYG-006`), `~/.codeium/windsurf/mcp_config.json`, `~/.windsurf/mcp.json`, and Claude Desktop `claude_desktop_config.json` on Windows (`%APPDATA%\Claude\`), macOS (`~/Library/Application Support/Claude/`), and Linux (`$XDG_CONFIG_HOME/Claude/` or `~/.config/Claude/`).
-- **Claude Code session transcripts (`--transcripts` / `--global`):** `~/.claude/projects/**/*.jsonl` (including `subagents/*.jsonl`, plus `$CLAUDE_CONFIG_DIR/projects` if set) — streamed line-by-line, tail-bounded at 10 MiB per file and the 200 most recent sessions, skipping base64 image blocks, deduplicated per file, and scan-only (never auto-edited).
+- **Global (`--global`):** `~/.claude/settings.json`, `~/.claude/settings.local.json`, `~/.claude.json` (including `projects.*.mcpServers`), `~/.cursor/mcp.json`, `~/.cursor/settings.json`, `~/.codex/config.toml`, `~/.codex/auth.json` (checked for permissive POSIX modes via `AG-HYG-006`), `~/.codeium/windsurf/mcp_config.json`, `~/.windsurf/mcp.json`, and Claude Desktop `claude_desktop_config.json` on Windows (`%APPDATA%\Claude\`), macOS (`~/Library/Application Support/Claude/`), and Linux (`$XDG_CONFIG_HOME/Claude/` or `~/.config/Claude/`). Also includes Claude Code session transcripts (unless `--no-transcripts`) and shell history (unless `--no-shell-history`).
+- **Claude Code session transcripts (`--transcripts` / `--global`):** `~/.claude/projects/**/*.jsonl` (including `subagents/*.jsonl`, plus `$CLAUDE_CONFIG_DIR/projects` if set) — streamed line-by-line across whole files by default (no 10 MiB tail limit or 200-file default cap; pass `--max-transcripts <n>` to cap to the most recent `<n>` sessions), skipping base64 image blocks, deduplicated per file, grouped across files in terminal output (`--json` and `--sarif` retain every per-file finding), and scan-only (never auto-edited).
 - **Staged (`--staged`):** Scans all staged files directly from the git index (`git show :<path>`) so unstaged working-tree changes do not interfere with pre-commit checks.
 - **Git history (`--git-history`):** Scans added lines in recent commits touching AI config and `.env` files (up to `--max-commits`, default `50`).
-- **Shell history (`--shell-history`):** Bash (`$HISTFILE` or `~/.bash_history`), Zsh (`~/.zsh_history`, plus macOS Apple Terminal's `~/.zsh_sessions/*.history` / `*.historynew` and `$SHELL_SESSION_DIR`, capped at the 500 most recent session files), Fish (`$XDG_DATA_HOME/fish/fish_history` or `~/.local/share/fish/fish_history`), and PowerShell `PSReadLine` (`ConsoleHost_history.txt` on Windows/macOS/Linux).
+- **Shell history (`--shell-history` / `--global`):** Bash (`$HISTFILE` or `~/.bash_history`, plus macOS Apple Terminal's `~/.bash_sessions/*.history` / `*.historynew` and `$SHELL_SESSION_DIR`), Zsh (`$ZDOTDIR/.zsh_history` or `~/.zsh_history`, plus macOS Apple Terminal's `$ZDOTDIR/.zsh_sessions/` / `~/.zsh_sessions/*.history` / `*.historynew` and `$SHELL_SESSION_DIR`, capped at the 500 most recent session files), Fish (`$XDG_DATA_HOME/fish/fish_history` or `~/.local/share/fish/fish_history`), and PowerShell `PSReadLine` (`ConsoleHost_history.txt` on Windows/macOS/Linux). Repeated secrets across multiple shell-history files are grouped in terminal output (`--json` and `--sarif` retain every per-file finding).
 
 ### Rule Coverage (23 Secret Rules + 8 Config/Hygiene Rules)
 
@@ -301,6 +303,8 @@ jobs:
 | `0` | Clean scan (no findings `>= --fail-on`), successful `fix`/`harden`/`hook`, or `--help`/`--version` |
 | `1` | `scan` found at least one issue meeting or exceeding `--fail-on` |
 | `2` | Invalid CLI usage/unknown flag, missing target path, `--json` + `--sarif` together, hook `conflict` without `--force`, `hook` run outside a git repo, or non-interactive `fix` without `--yes`/`--dry-run` |
+
+> **Note:** `scan --global` includes Claude Code session transcripts and shell history by default, so it can exit `1` on findings in those files. Scripts running `scan --global` that only want config checks can pass `--no-transcripts --no-shell-history`.
 
 ## Security & Privacy Guarantees
 
