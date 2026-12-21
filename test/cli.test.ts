@@ -309,3 +309,167 @@ describe('CLI fix, harden, and hook subcommands', () => {
     }
   });
 });
+
+function withTempHome<T>(homeDir: string, fn: () => Promise<T>): Promise<T> {
+  const prevHome = process.env['HOME'];
+  const prevUserProfile = process.env['USERPROFILE'];
+  process.env['HOME'] = homeDir;
+  process.env['USERPROFILE'] = homeDir;
+  return fn().finally(() => {
+    if (prevHome === undefined) delete process.env['HOME'];
+    else process.env['HOME'] = prevHome;
+    if (prevUserProfile === undefined) delete process.env['USERPROFILE'];
+    else process.env['USERPROFILE'] = prevUserProfile;
+  });
+}
+
+describe('CLI v0.2.0 transcripts, shell-history tip, and masking', () => {
+  it('supports --transcripts, --global --no-transcripts, and rejects --transcripts --no-transcripts (exit 2)', async () => {
+    const project = createTempDir('agent-guard-cli-tr-proj-');
+    const home = createTempDir('agent-guard-cli-tr-home-');
+    try {
+      const key = SYNTHETIC.anthropicKey();
+      home.write(
+        '.claude/projects/demo/session.jsonl',
+        JSON.stringify({
+          type: 'user',
+          message: { role: 'user', content: `ANTHROPIC_API_KEY=${key}` },
+        }) + '\n',
+      );
+
+      // Mutual exclusion -> exit 2
+      const capErr = createCapturedIO(project.dir);
+      const errCode = await runCli(
+        ['scan', project.dir, '--transcripts', '--no-transcripts'],
+        capErr.io,
+      );
+      assert.equal(errCode, 2);
+      assert.ok(capErr.stderr().length > 0);
+
+      await withTempHome(home.dir, async () => {
+        // Standalone --transcripts
+        const capTr = createCapturedIO(project.dir);
+        const trCode = await runCli(['scan', project.dir, '--transcripts', '--json'], capTr.io);
+        assert.equal(trCode, 1);
+        const trParsed = JSON.parse(capTr.stdout()) as ScanResult;
+        assert.equal(trParsed.mode.transcripts, true);
+        assert.ok(trParsed.findings.some((f) => f.sourceKind === 'claude-transcript'));
+        assert.ok(!capTr.stdout().includes(key));
+
+        // --global --no-transcripts
+        const capNoTr = createCapturedIO(project.dir);
+        const noTrCode = await runCli(
+          ['scan', project.dir, '--global', '--no-transcripts', '--json'],
+          capNoTr.io,
+        );
+        assert.equal(noTrCode, 0);
+        const noTrParsed = JSON.parse(capNoTr.stdout()) as ScanResult;
+        assert.equal(noTrParsed.mode.global, true);
+        assert.equal(noTrParsed.mode.transcripts, false);
+        assert.equal(
+          noTrParsed.findings.filter((f) => f.sourceKind === 'claude-transcript').length,
+          0,
+        );
+      });
+    } finally {
+      project.cleanup();
+      home.cleanup();
+    }
+  });
+
+  it('shows --shell-history tip on scan --global when findings exist, and hides it with --quiet', async () => {
+    const project = createTempDir('agent-guard-cli-tip-proj-');
+    const home = createTempDir('agent-guard-cli-tip-home-');
+    try {
+      const key = SYNTHETIC.anthropicKey();
+      project.write('.claude/settings.local.json', sampleClaudeSettingsLocal(key));
+
+      await withTempHome(home.dir, async () => {
+        const capLoud = createCapturedIO(project.dir);
+        const loudCode = await runCli(['scan', project.dir, '--global'], capLoud.io);
+        assert.equal(loudCode, 1);
+        assert.ok(
+          capLoud.stdout().includes('--shell-history'),
+          `Expected --shell-history tip in global output, got:\n${capLoud.stdout()}`,
+        );
+        assert.ok(!capLoud.stdout().includes(key));
+
+        const capQuiet = createCapturedIO(project.dir);
+        const quietCode = await runCli(['scan', project.dir, '--global', '--quiet'], capQuiet.io);
+        assert.equal(quietCode, 1);
+        assert.ok(
+          !capQuiet.stdout().includes('--shell-history'),
+          `Expected --shell-history tip to be hidden with --quiet, got:\n${capQuiet.stdout()}`,
+        );
+        assert.ok(!capQuiet.stdout().includes(key));
+      });
+    } finally {
+      project.cleanup();
+      home.cleanup();
+    }
+  });
+
+  it('masks all secrets in --json and --sarif output for ~/.zsh_sessions and ~/.claude/projects/**/*.jsonl', async () => {
+    const project = createTempDir('agent-guard-cli-mask-proj-');
+    const home = createTempDir('agent-guard-cli-mask-home-');
+    try {
+      const zshGh = SYNTHETIC.githubToken();
+      const trAnthropic = SYNTHETIC.anthropicKey();
+      const trSlack = SYNTHETIC.slackWebhook();
+
+      home.write(
+        '.zsh_sessions/1111.history',
+        `: 1700000001:0;export GITHUB_TOKEN=${zshGh}\n`,
+      );
+      home.write(
+        '.claude/projects/demo/session-1.jsonl',
+        [
+          JSON.stringify({
+            type: 'user',
+            message: { role: 'user', content: `key=${trAnthropic}` },
+          }),
+          JSON.stringify({
+            type: 'user',
+            message: {
+              role: 'user',
+              content: [{ type: 'tool_result', content: `webhook=${trSlack}` }],
+            },
+          }),
+        ].join('\n') + '\n',
+      );
+
+      await withTempHome(home.dir, async () => {
+        const capJson = createCapturedIO(project.dir);
+        const jsonCode = await runCli(
+          ['scan', project.dir, '--global', '--shell-history', '--json'],
+          capJson.io,
+        );
+        assert.equal(jsonCode, 1);
+        const jsonOut = capJson.stdout();
+        for (const secret of [zshGh, trAnthropic, trSlack]) {
+          assert.ok(!jsonOut.includes(secret), 'JSON output leaked raw secret');
+        }
+        const parsed = JSON.parse(jsonOut) as ScanResult;
+        assert.ok(parsed.findings.some((f) => f.sourceKind === 'shell-history'));
+        assert.ok(parsed.findings.some((f) => f.sourceKind === 'claude-transcript'));
+
+        const capSarif = createCapturedIO(project.dir);
+        const sarifCode = await runCli(
+          ['scan', project.dir, '--global', '--shell-history', '--sarif'],
+          capSarif.io,
+        );
+        assert.equal(sarifCode, 1);
+        const sarifOut = capSarif.stdout();
+        for (const secret of [zshGh, trAnthropic, trSlack]) {
+          assert.ok(!sarifOut.includes(secret), 'SARIF output leaked raw secret');
+        }
+        const sarif = JSON.parse(sarifOut) as { version: string; runs: Array<{ results: unknown[] }> };
+        assert.equal(sarif.version, '2.1.0');
+        assert.ok((sarif.runs[0]?.results.length ?? 0) >= 3);
+      });
+    } finally {
+      project.cleanup();
+      home.cleanup();
+    }
+  });
+});

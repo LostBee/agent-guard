@@ -5,13 +5,16 @@ import {
   analyzeEnvDrift,
   discoverGlobalTargets,
   discoverLocalTargets,
+  discoverTranscriptTargets,
   parseJsonc,
   resolveGitRoot,
   safeReadTextFile,
   scan,
+  scanClaudeTranscripts,
   stripJsonComments,
   toPosixRelative,
 } from '../src/scanners/index.js';
+import { discoverShellHistoryTargets, scanShellHistory } from '../src/scanners/shell-history.js';
 import {
   SYNTHETIC,
   createTempDir,
@@ -873,6 +876,346 @@ describe('v0.2 security & audit regressions (scanners)', () => {
       assert.ok(!JSON.stringify(allScan).includes(key));
     } finally {
       tmp.cleanup();
+    }
+  });
+});
+
+describe('v0.2.0 macOS ~/.zsh_sessions/ and $SHELL_SESSION_DIR', () => {
+  it('discovers .history and .historynew (case-insensitive) alongside ~/.zsh_history and $SHELL_SESSION_DIR', () => {
+    const home = createTempDir('agent-guard-zsh-disc-');
+    const customSessionDir = createTempDir('agent-guard-zsh-env-');
+    try {
+      home.write('.zsh_history', ': 1700000001:0;ls\n');
+      home.write('.zsh_sessions/11111111-2222-3333-4444-555555555555.history', 'echo hi\n');
+      home.write('.zsh_sessions/66666666-7777-8888-9999-000000000000.HISTORYNEW', 'echo new\n');
+      home.write('.zsh_sessions/ignored.session', 'echo ignore\n');
+      customSessionDir.write('AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE.History', 'echo custom\n');
+
+      const targets = discoverShellHistoryTargets(home.dir, {
+        SHELL_SESSION_DIR: customSessionDir.dir,
+      });
+      const display = targets.map((t) => t.displayPath);
+      const abs = targets.map((t) => t.absolutePath);
+
+      assert.ok(display.includes('~/.zsh_history'), 'Expected ~/.zsh_history');
+      assert.ok(
+        display.includes('~/.zsh_sessions/11111111-2222-3333-4444-555555555555.history'),
+        'Expected .history session file',
+      );
+      assert.ok(
+        display.includes('~/.zsh_sessions/66666666-7777-8888-9999-000000000000.HISTORYNEW'),
+        'Expected case-insensitive .HISTORYNEW session file',
+      );
+      assert.ok(
+        !display.some((p) => p.endsWith('ignored.session')),
+        'Must ignore non-history .session files',
+      );
+      assert.ok(
+        abs.some((p) => p.endsWith('AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE.History')),
+        'Expected $SHELL_SESSION_DIR .History file',
+      );
+    } finally {
+      home.cleanup();
+      customSessionDir.cleanup();
+    }
+  });
+
+  it('deduplicates repeated identical tokens per file while reporting distinct secrets', () => {
+    const home = createTempDir('agent-guard-zsh-dedup-');
+    try {
+      const ghToken = SYNTHETIC.githubToken();
+      const anthropicKey = SYNTHETIC.anthropicKey();
+      const lines = [
+        ...Array.from({ length: 10 }, (_, i) => `: 17000000${i < 10 ? `0${i}` : i}:0;export GITHUB_TOKEN=${ghToken}`),
+        `: 1700000099:0;export ANTHROPIC_API_KEY=${anthropicKey}`,
+      ];
+      home.write('.zsh_sessions/1111-aaaa.history', lines.join('\n') + '\n');
+
+      const result = scanShellHistory({ homeDir: home.dir });
+      assert.equal(result.findings.length, 2, `Expected 2 deduped findings, got ${result.findings.length}`);
+      assert.equal(
+        result.findings.filter((f) => f.ruleId === 'AG-SEC-006').length,
+        1,
+        'Same GitHub token exported 10 times in one file must yield 1 finding',
+      );
+      assert.equal(
+        result.findings.filter((f) => f.ruleId === 'AG-SEC-001').length,
+        1,
+        'Second distinct Anthropic key in the same file must yield a 2nd finding',
+      );
+
+      const serialized = JSON.stringify(result);
+      assert.ok(!serialized.includes(ghToken), 'Must not leak raw GitHub token');
+      assert.ok(!serialized.includes(anthropicKey), 'Must not leak raw Anthropic key');
+      for (const f of result.findings) {
+        assert.ok(!f.maskedMatch.includes(ghToken));
+        assert.ok(!f.maskedMatch.includes(anthropicKey));
+        assert.ok(!f.maskedSnippet.includes(ghToken));
+        assert.ok(!f.maskedSnippet.includes(anthropicKey));
+      }
+    } finally {
+      home.cleanup();
+    }
+  });
+});
+
+describe('v0.2.0 Claude Code session transcripts (~/.claude/projects/**/*.jsonl)', () => {
+  it('detects user text, tool_use.Bash.command, tool_result webhook, and subagent transcripts with strict masking', async () => {
+    const home = createTempDir('agent-guard-transcripts-');
+    try {
+      const anthropicKey = SYNTHETIC.anthropicKey();
+      const ghToken = SYNTHETIC.githubToken();
+      const slackWebhook = SYNTHETIC.slackWebhook();
+      const subagentKey = SYNTHETIC.openRouterKey();
+
+      const mainSessionLines = [
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u-1',
+          message: { role: 'user', content: `Here is my key: ${anthropicKey}` },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'a-1',
+          message: {
+            role: 'assistant',
+            content: [
+              {
+                type: 'tool_use',
+                name: 'Bash',
+                input: { command: `curl -H "Authorization: token ${ghToken}" https://api.github.com/user` },
+              },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u-2',
+          message: {
+            role: 'user',
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: 'tu-1',
+                content: `Posted to ${slackWebhook}`,
+              },
+            ],
+          },
+        }),
+      ];
+      home.write('.claude/projects/demo-app/session-1.jsonl', mainSessionLines.join('\n') + '\n');
+      home.write(
+        '.claude/projects/demo-app/subagents/agent-sub1.jsonl',
+        JSON.stringify({
+          type: 'user',
+          message: { role: 'user', content: `OPENROUTER_API_KEY=${subagentKey}` },
+        }) + '\n',
+      );
+
+      const discovered = discoverTranscriptTargets(home.dir);
+      assert.equal(discovered.targets.length, 2, 'Expected main + subagent transcript discovery');
+
+      const result = await scanClaudeTranscripts({ homeDir: home.dir });
+      assert.equal(result.filesScanned, 2);
+
+      assert.ok(
+        result.findings.some((f) => f.ruleId === 'AG-SEC-001' && f.sourceKind === 'claude-transcript'),
+        'Expected Anthropic key in user message',
+      );
+      assert.ok(
+        result.findings.some(
+          (f) =>
+            f.ruleId === 'AG-SEC-006' &&
+            f.jsonPath === 'tool_use.Bash.command' &&
+            f.sourceKind === 'claude-transcript',
+        ),
+        'Expected GitHub PAT with jsonPath === tool_use.Bash.command',
+      );
+      assert.ok(
+        result.findings.some(
+          (f) =>
+            f.ruleId === 'AG-SEC-009' &&
+            f.jsonPath?.startsWith('tool_result.') &&
+            f.sourceKind === 'claude-transcript',
+        ),
+        'Expected Slack webhook in tool_result',
+      );
+      assert.ok(
+        result.findings.some(
+          (f) =>
+            f.ruleId === 'AG-SEC-022' &&
+            f.file.includes('subagents/agent-sub1.jsonl'),
+        ),
+        'Expected OpenRouter key in subagent transcript',
+      );
+      assert.ok(result.findings.every((f) => f.autoFixable === false));
+
+      const serialized = JSON.stringify(result);
+      for (const secret of [anthropicKey, ghToken, slackWebhook, subagentKey]) {
+        assert.ok(!serialized.includes(secret), 'Transcript scan must not leak raw secret');
+      }
+      for (const f of result.findings) {
+        assert.equal('rawMatch' in f, false);
+        for (const secret of [anthropicKey, ghToken, slackWebhook, subagentKey]) {
+          assert.ok(!f.maskedMatch.includes(secret));
+          assert.ok(!f.maskedSnippet.includes(secret));
+        }
+      }
+    } finally {
+      home.cleanup();
+    }
+  });
+
+  it('deduplicates the same key repeated across 5 turns in one JSONL file to 1 finding', async () => {
+    const home = createTempDir('agent-guard-transcript-dedup-');
+    try {
+      const key = SYNTHETIC.anthropicKey();
+      const lines = Array.from({ length: 5 }, (_, i) =>
+        JSON.stringify({
+          type: 'user',
+          uuid: `turn-${i}`,
+          message: { role: 'user', content: `Turn ${i}: ANTHROPIC_API_KEY=${key}` },
+        }),
+      );
+      home.write('.claude/projects/demo/repeat.jsonl', lines.join('\n') + '\n');
+
+      const result = await scanClaudeTranscripts({ homeDir: home.dir });
+      assert.equal(result.findings.length, 1, `Expected 1 deduped finding, got ${result.findings.length}`);
+      assert.equal(result.findings[0]?.ruleId, 'AG-SEC-001');
+      assert.ok(!JSON.stringify(result).includes(key));
+    } finally {
+      home.cleanup();
+    }
+  });
+
+  it('skips a 200 KiB base64 image block with 0 false positives and fast runtime', async () => {
+    const home = createTempDir('agent-guard-transcript-img-');
+    try {
+      // Deterministic pseudo-base64 payload (~200 KiB)
+      const chunk = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+      const base64Data = chunk.repeat(Math.ceil((200 * 1024) / chunk.length)).slice(0, 200 * 1024);
+
+      const line = JSON.stringify({
+        type: 'user',
+        message: {
+          role: 'user',
+          content: [
+            {
+              type: 'image',
+              source: {
+                type: 'base64',
+                media_type: 'image/png',
+                data: base64Data,
+              },
+            },
+          ],
+        },
+      });
+      home.write('.claude/projects/demo/image.jsonl', line + '\n');
+
+      const start = Date.now();
+      const result = await scanClaudeTranscripts({ homeDir: home.dir });
+      const elapsedMs = Date.now() - start;
+
+      assert.equal(result.findings.length, 0, '200 KiB base64 image block must produce 0 findings');
+      assert.ok(elapsedMs < 5000, `Expected fast image skip, took ${elapsedMs}ms`);
+    } finally {
+      home.cleanup();
+    }
+  });
+
+  it('tail-streams a transcript exceeding maxBytesPerFile, emits FILE_TOO_LARGE, and detects secret in tail', async () => {
+    const home = createTempDir('agent-guard-transcript-tail-');
+    try {
+      const tailKey = SYNTHETIC.anthropicKey();
+      const paddingLines = Array.from({ length: 40 }, (_, i) =>
+        JSON.stringify({
+          type: 'user',
+          message: { role: 'user', content: `filler message ${i} ${'lorem ipsum '.repeat(10)}` },
+        }),
+      );
+      const tailLine = JSON.stringify({
+        type: 'user',
+        message: { role: 'user', content: `last turn key=${tailKey}` },
+      });
+      home.write('.claude/projects/demo/large.jsonl', [...paddingLines, tailLine].join('\n') + '\n');
+
+      const result = await scanClaudeTranscripts({ homeDir: home.dir, maxBytesPerFile: 1024 });
+      assert.ok(
+        result.warnings.some((w) => w.code === 'FILE_TOO_LARGE'),
+        `Expected FILE_TOO_LARGE warning, got: ${JSON.stringify(result.warnings)}`,
+      );
+      assert.ok(
+        result.findings.some((f) => f.ruleId === 'AG-SEC-001'),
+        'Expected secret in transcript tail to be detected',
+      );
+      assert.ok(!JSON.stringify(result).includes(tailKey));
+    } finally {
+      home.cleanup();
+    }
+  });
+
+  it('respects global / noTranscripts / transcripts scan modes and .agent-guard.json ignoreIds', async () => {
+    const project = createTempDir('agent-guard-tr-proj-');
+    const home = createTempDir('agent-guard-tr-home-');
+    try {
+      const key = SYNTHETIC.anthropicKey();
+      home.write(
+        '.claude/projects/demo/s1.jsonl',
+        JSON.stringify({
+          type: 'user',
+          message: { role: 'user', content: `ANTHROPIC_API_KEY=${key}` },
+        }) + '\n',
+      );
+
+      // global: true -> includes transcripts
+      const globalRes = await scan({ targetPath: project.dir, global: true, homeDir: home.dir });
+      assert.equal(globalRes.mode.transcripts, true);
+      const trFinding = globalRes.findings.find((f) => f.sourceKind === 'claude-transcript');
+      assert.ok(trFinding, 'Expected transcript finding in global scan');
+
+      // global: true, noTranscripts: true -> skips transcripts
+      const noTrRes = await scan({
+        targetPath: project.dir,
+        global: true,
+        noTranscripts: true,
+        homeDir: home.dir,
+      });
+      assert.equal(noTrRes.mode.transcripts, false);
+      assert.equal(
+        noTrRes.findings.filter((f) => f.sourceKind === 'claude-transcript').length,
+        0,
+        'Expected no transcript findings when noTranscripts is true',
+      );
+
+      // transcripts: true standalone -> includes transcripts
+      const standaloneRes = await scan({
+        targetPath: project.dir,
+        transcripts: true,
+        homeDir: home.dir,
+      });
+      assert.equal(standaloneRes.mode.transcripts, true);
+      assert.equal(
+        standaloneRes.findings.filter((f) => f.sourceKind === 'claude-transcript').length,
+        1,
+      );
+
+      // .agent-guard.json ignoreIds silences transcript finding cleanly
+      project.write('.agent-guard.json', JSON.stringify({ ignoreIds: [trFinding.id] }));
+      const ignoredRes = await scan({
+        targetPath: project.dir,
+        transcripts: true,
+        homeDir: home.dir,
+      });
+      assert.equal(
+        ignoredRes.findings.filter((f) => f.sourceKind === 'claude-transcript').length,
+        0,
+        'Expected ignoreIds in .agent-guard.json to silence transcript finding',
+      );
+      assert.ok(!JSON.stringify(globalRes).includes(key));
+    } finally {
+      project.cleanup();
+      home.cleanup();
     }
   });
 });

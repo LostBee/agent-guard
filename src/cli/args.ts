@@ -12,6 +12,8 @@ export interface ScanCommand {
   kind: 'scan';
   targetPath: string;
   global: boolean;
+  transcripts: boolean;
+  noTranscripts: boolean;
   staged: boolean;
   allFiles: boolean;
   shellHistory: boolean;
@@ -103,10 +105,12 @@ export function getHelpText(): string {
     '  hook     Manage git pre-commit hook running `agent-guard scan --staged`',
     '',
     'Scan Options:',
-    '  -g, --global              Also scan global user configs (~/.claude, ~/.cursor, ~/.codex, ~/.windsurf, Claude Desktop)',
+    '  -g, --global              Also scan global user configs (~/.claude, ~/.cursor, ~/.codex, ~/.windsurf, Claude Desktop; includes Claude session transcripts unless --no-transcripts)',
+    '  --transcripts             Scan Claude Code session transcripts under ~/.claude/projects/**/*.jsonl (#95680)',
+    '  --no-transcripts          Skip session transcripts during --global',
     '  --staged                  Scan all git staged files (for pre-commit hooks)',
     '  --all-files               Scan all non-binary repository files instead of only AI agent configs & .env files',
-    '  --shell-history           Also scan bash, zsh, fish, and PowerShell PSReadLine history',
+    '  --shell-history           Also scan Bash, Zsh (including macOS ~/.zsh_sessions/), Fish, and PowerShell PSReadLine history',
     '  --git-history             Also scan recent git commits touching AI config & .env files',
     '  --max-commits <n>         Max commits for --git-history (default: 50)',
     '  --json                    Output structured JSON',
@@ -178,6 +182,8 @@ function parseScanArgs(rest: readonly string[]): ParseResult {
     kind: 'scan',
     targetPath: '.',
     global: false,
+    transcripts: false,
+    noTranscripts: false,
     staged: false,
     allFiles: false,
     shellHistory: false,
@@ -217,6 +223,18 @@ function parseScanArgs(rest: readonly string[]): ParseResult {
             return { ok: false, error: `Option ${flag} does not accept a value.` };
           }
           cmd.global = true;
+          break;
+        case '--transcripts':
+          if (inlineValue !== undefined) {
+            return { ok: false, error: `Option ${flag} does not accept a value.` };
+          }
+          cmd.transcripts = true;
+          break;
+        case '--no-transcripts':
+          if (inlineValue !== undefined) {
+            return { ok: false, error: `Option ${flag} does not accept a value.` };
+          }
+          cmd.noTranscripts = true;
           break;
         case '--staged':
           if (inlineValue !== undefined) {
@@ -320,6 +338,10 @@ function parseScanArgs(rest: readonly string[]): ParseResult {
 
   if (cmd.json && cmd.sarif) {
     return { ok: false, error: 'Options --json and --sarif are mutually exclusive.' };
+  }
+
+  if (cmd.transcripts && cmd.noTranscripts) {
+    return { ok: false, error: 'Options --transcripts and --no-transcripts are mutually exclusive.' };
   }
 
   return { ok: true, command: cmd };

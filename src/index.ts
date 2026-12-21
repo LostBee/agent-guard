@@ -19,6 +19,7 @@ export {
   analyzeEnvDrift,
   discoverGlobalTargets,
   discoverLocalTargets,
+  discoverTranscriptTargets,
   getGitTrackedFiles,
   isBinaryBuffer,
   isGitIgnored,
@@ -30,6 +31,7 @@ export {
   resolveGitRoot,
   safeReadTextFile,
   scan,
+  scanClaudeTranscripts,
   stripJsonComments,
   toPosixRelative,
 } from './scanners/index.js';

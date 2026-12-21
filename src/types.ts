@@ -1,4 +1,4 @@
-export const VERSION = '0.1.3';
+export const VERSION = '0.2.0';
 
 export type Severity = 'critical' | 'high' | 'medium' | 'low';
 
@@ -16,6 +16,7 @@ export type Confidence = 'high' | 'medium';
 export type SourceKind =
   | 'claude-settings'
   | 'claude-desktop-config'
+  | 'claude-transcript'
   | 'cursor-config'
   | 'codex-config'
   | 'windsurf-config'
@@ -127,6 +128,10 @@ export interface ScanOptions {
   staged?: boolean;
   shellHistory?: boolean;
   gitHistory?: boolean;
+  transcripts?: boolean;
+  noTranscripts?: boolean;
+  maxTranscriptFiles?: number;
+  maxTranscriptBytesPerFile?: number;
   maxCommits?: number;        // Default: 50
   maxFileSizeBytes?: number;  // Default: 1_048_576 (1 MiB)
   failOn?: Severity;          // Default: 'low'
@@ -156,6 +161,7 @@ export interface ScanResult {
     staged: boolean;
     shellHistory: boolean;
     gitHistory: boolean;
+    transcripts: boolean;
   };
   findings: Finding[];
   warnings: ScanWarning[];

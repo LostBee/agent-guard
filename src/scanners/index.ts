@@ -44,6 +44,7 @@ import {
 } from './git.js';
 import { parseJsonc, stripJsonComments } from './jsonc.js';
 import { scanShellHistory } from './shell-history.js';
+import { discoverTranscriptTargets, scanClaudeTranscripts } from './transcripts.js';
 import {
   analyzeEnvDrift,
   discoverGlobalTargets,
@@ -64,6 +65,8 @@ export {
   parseJsonc,
   discoverLocalTargets,
   discoverGlobalTargets,
+  discoverTranscriptTargets,
+  scanClaudeTranscripts,
   analyzeEnvDrift,
   resolveGitRoot,
   resolveGitDir,
@@ -445,6 +448,8 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
   const globalMode = Boolean(options.global);
   const shellHistory = Boolean(options.shellHistory);
   const gitHistory = Boolean(options.gitHistory);
+  const shouldScanTranscripts =
+    !staged && Boolean(options.transcripts || (options.global && !options.noTranscripts));
 
   const findings: Finding[] = [];
   const warnings: ScanWarning[] = [];
@@ -847,6 +852,20 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
     filesSkipped += shellRes.filesSkipped;
   }
 
+  // 6. Claude Code transcript scanning (--transcripts, or default with --global)
+  if (shouldScanTranscripts) {
+    const transcriptRes = await scanClaudeTranscripts({
+      homeDir: options.homeDir,
+      env: options.env,
+      maxFiles: options.maxTranscriptFiles,
+      maxBytesPerFile: options.maxTranscriptBytesPerFile,
+    });
+    findings.push(...transcriptRes.findings);
+    warnings.push(...transcriptRes.warnings);
+    filesScanned += transcriptRes.filesScanned;
+    filesSkipped += transcriptRes.filesSkipped;
+  }
+
   const dedupedFindings = deduplicateAndSortFindings(findings);
   const finalFindings = applyIgnoreConfig(dedupedFindings, loadedIgnore.config);
   const durationMs = Math.max(0, Date.now() - startMs);
@@ -862,6 +881,7 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
       staged,
       shellHistory,
       gitHistory,
+      transcripts: shouldScanTranscripts,
     },
     findings: finalFindings,
     warnings,

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -30,13 +31,21 @@ export interface ShellHistoryScanOutput {
   filesSkipped: number;
 }
 
+export const MAX_ZSH_SESSION_FILES = 500;
 const MAX_HISTORY_COMMANDS = 10_000;
 const ZSH_EXTENDED_RE = /^:\s*\d+:\d+;(.*)$/;
+const ZSH_SESSION_HISTORY_RE = /\.history(?:new)?$/i;
 
-export function discoverShellHistoryTargets(
+interface ShellHistoryDiscoveryResult {
+  targets: ShellHistoryTarget[];
+  warnings: ScanWarning[];
+  skippedFiles: number;
+}
+
+function discoverShellHistoryInternal(
   homeDir?: string,
   env?: Record<string, string | undefined>,
-): ShellHistoryTarget[] {
+): ShellHistoryDiscoveryResult {
   const resolvedHome = path.resolve(homeDir ?? os.homedir());
   // Keep tests deterministic when homeDir is overridden without env
   const resolvedEnv = env ?? (homeDir ? {} : process.env);
@@ -108,10 +117,15 @@ export function discoverShellHistoryTargets(
 
   const seen = new Set<string>();
   const targets: ShellHistoryTarget[] = [];
+  const warnings: ScanWarning[] = [];
+  let skippedFiles = 0;
+
+  const normalizeKey = (p: string): string =>
+    process.platform === 'win32' ? p.toLowerCase() : p;
 
   for (const c of candidates) {
     const resolved = path.resolve(c.absPath);
-    const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    const key = normalizeKey(resolved);
     if (seen.has(key)) continue;
 
     try {
@@ -129,7 +143,108 @@ export function discoverShellHistoryTargets(
     }
   }
 
-  return targets;
+  // macOS Apple Terminal ~/.zsh_sessions/ and $SHELL_SESSION_DIR
+  const sessionDirs: string[] = [];
+  const seenSessionDirs = new Set<string>();
+  const pushSessionDir = (dirPath: string): void => {
+    const resolvedDir = path.resolve(dirPath);
+    const dirKey = normalizeKey(resolvedDir);
+    if (seenSessionDirs.has(dirKey)) return;
+    seenSessionDirs.add(dirKey);
+    sessionDirs.push(resolvedDir);
+  };
+
+  const shellSessionDir = resolvedEnv['SHELL_SESSION_DIR'];
+  if (shellSessionDir && shellSessionDir.trim().length > 0) {
+    pushSessionDir(shellSessionDir.trim());
+  }
+  pushSessionDir(path.join(resolvedHome, '.zsh_sessions'));
+
+  interface ZshSessionEntry {
+    absolutePath: string;
+    fileName: string;
+    mtimeMs: number;
+  }
+
+  const sessionEntries: ZshSessionEntry[] = [];
+  let firstMatchedSessionDir: string | undefined;
+
+  for (const sessionDir of sessionDirs) {
+    let entries: string[];
+    try {
+      const dirStat = fs.statSync(sessionDir);
+      if (!dirStat.isDirectory()) continue;
+      entries = fs.readdirSync(sessionDir);
+    } catch {
+      // Silently skip missing or unreadable session directories
+      continue;
+    }
+
+    for (const entryName of entries) {
+      if (!ZSH_SESSION_HISTORY_RE.test(entryName)) continue;
+      const fullPath = path.resolve(sessionDir, entryName);
+      const key = normalizeKey(fullPath);
+      if (seen.has(key)) continue;
+
+      try {
+        const st = fs.statSync(fullPath);
+        if (st.isFile()) {
+          seen.add(key);
+          if (firstMatchedSessionDir === undefined) {
+            firstMatchedSessionDir = sessionDir;
+          }
+          sessionEntries.push({
+            absolutePath: fullPath,
+            fileName: entryName,
+            mtimeMs: st.mtimeMs,
+          });
+        }
+      } catch {
+        // Silently skip unreadable or vanished session files
+      }
+    }
+  }
+
+  sessionEntries.sort((a, b) => {
+    if (b.mtimeMs !== a.mtimeMs) {
+      return b.mtimeMs - a.mtimeMs;
+    }
+    const nameDiff = a.fileName.localeCompare(b.fileName);
+    if (nameDiff !== 0) {
+      return nameDiff;
+    }
+    return a.absolutePath.localeCompare(b.absolutePath);
+  });
+
+  if (sessionEntries.length > MAX_ZSH_SESSION_FILES) {
+    const totalFound = sessionEntries.length;
+    skippedFiles = totalFound - MAX_ZSH_SESSION_FILES;
+    sessionEntries.length = MAX_ZSH_SESSION_FILES;
+    warnings.push({
+      code: 'FILE_TOO_LARGE',
+      file: firstMatchedSessionDir
+        ? formatHomeDisplayPath(resolvedHome, firstMatchedSessionDir)
+        : '~/.zsh_sessions',
+      message: `Found ${totalFound} zsh session history files; capped at the ${MAX_ZSH_SESSION_FILES} most recent files (${skippedFiles} older files skipped).`,
+    });
+  }
+
+  for (const entry of sessionEntries) {
+    targets.push({
+      shell: 'zsh',
+      absolutePath: entry.absolutePath,
+      displayPath: formatHomeDisplayPath(resolvedHome, entry.absolutePath),
+    });
+  }
+
+  return { targets, warnings, skippedFiles };
+}
+
+export function discoverShellHistoryTargets(
+  homeDir?: string,
+  env?: Record<string, string | undefined>,
+): ShellHistoryTarget[] {
+  return discoverShellHistoryInternal(homeDir, env).targets;
 }
 
 export function parseBashOrPowerShellHistory(content: string): ParsedHistoryCommand[] {
@@ -219,7 +334,10 @@ export function scanShellHistory(options?: {
   let filesSkipped = 0;
 
   const maxBytes = options?.maxFileSizeBytes ?? DEFAULT_MAX_FILE_SIZE_BYTES;
-  const targets = discoverShellHistoryTargets(options?.homeDir, options?.env);
+  const discovered = discoverShellHistoryInternal(options?.homeDir, options?.env);
+  warnings.push(...discovered.warnings);
+  filesSkipped += discovered.skippedFiles;
+  const targets = discovered.targets;
 
   for (const target of targets) {
     const read = safeReadTailTextFile(target.absolutePath, maxBytes);
@@ -249,6 +367,7 @@ export function scanShellHistory(options?: {
     }
 
     const nextOcc = createOccurrenceCounter();
+    const seenSecretsInFile = new Set<string>();
 
     for (const entry of commands) {
       const detections = detectSecretsInCommand(
@@ -261,6 +380,13 @@ export function scanShellHistory(options?: {
       );
 
       for (const d of detections) {
+        const secretHash = createHash('sha256').update(d.rawMatch).digest('hex');
+        const dedupKey = `${d.ruleId}\0${secretHash}`;
+        if (seenSecretsInFile.has(dedupKey)) {
+          continue;
+        }
+        seenSecretsInFile.add(dedupKey);
+
         const occ = nextOcc(`${d.ruleId}\0${target.displayPath}\0${d.maskedMatch}`);
         findings.push({
           id: computeFindingId(d.ruleId, target.displayPath, d.maskedMatch, occ),

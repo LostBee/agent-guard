@@ -113,6 +113,8 @@ export async function runCli(argv: string[], io?: CliIO): Promise<number> {
       const result = await scan({
         targetPath,
         global: command.global,
+        transcripts: command.transcripts,
+        noTranscripts: command.noTranscripts,
         staged: command.staged,
         allFiles: command.allFiles,
         shellHistory: command.shellHistory,

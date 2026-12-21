@@ -245,6 +245,14 @@ export function formatScanTerminal(
     );
   }
 
+  if (!quiet && result.mode.global && !result.mode.shellHistory) {
+    lines.push(
+      palette.cyan(
+        'Tip: pass --shell-history to also audit Bash, Zsh (~/.zsh_sessions), Fish, and PowerShell history.',
+      ),
+    );
+  }
+
   return `${lines.join('\n')}\n`;
 }
 
