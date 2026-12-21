@@ -387,6 +387,37 @@ describe('fix remediation', () => {
       tmp.cleanup();
     }
   });
+
+  it('fix --global skips shell history (~/.zsh_history and ~/.zsh_sessions/*.history) without inflating skippedFindings', async () => {
+    const project = createTempDir();
+    const home = createTempDir('agent-guard-history-home-');
+    try {
+      const key1 = SYNTHETIC.anthropicKey();
+      const key2 = SYNTHETIC.githubToken();
+      home.write(
+        '.zsh_history',
+        `: 1700000000:0;curl -H "x-api-key: ${key1}" https://api.anthropic.com/v1/messages\n`,
+      );
+      home.write('.zsh_sessions/SESSION1.history', `GITHUB_TOKEN=${key2} gh auth status\n`);
+
+      const res = await fix({
+        targetPath: project.dir,
+        global: true,
+        dryRun: true,
+        homeDir: home.dir,
+        env: {},
+      });
+      assert.equal(res.actions.length, 0, `Expected 0 actions, got: ${JSON.stringify(res.actions)}`);
+      assert.equal(
+        res.skippedFindings,
+        0,
+        `Expected skippedFindings === 0 when secrets exist only in shell history, got ${res.skippedFindings}`,
+      );
+    } finally {
+      project.cleanup();
+      home.cleanup();
+    }
+  });
 });
 
 describe('harden', () => {

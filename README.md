@@ -34,7 +34,7 @@ Verbatim output captured against a disposable repository containing a synthetic 
 ### `agent-guard scan . --no-color`
 
 ```text
-agent-guard v0.2.0 — offline AI agent secret & config audit
+agent-guard v0.2.1 — offline AI agent secret & config audit
 
 .claude/settings.local.json
   CRITICAL  L4:34   AG-CFG-001  Anthropic API / Claude Code OAuth Key hardcoded in Claude permissions.allow[0] (sk-ant-a...kQz).
@@ -65,7 +65,7 @@ Tip: 3 issues are auto-fixable. Run 'agent-guard fix --dry-run' to preview or 'a
 ### `agent-guard fix --dry-run --no-color`
 
 ```text
-agent-guard v0.2.0 — fix (dry-run)
+agent-guard v0.2.1 — fix (dry-run)
 
 [PLANNED] .claude/settings.local.json AG-CFG-001 (allowlist-remove) — Remove permissions.allow[0] containing hardcoded secret
   Before: Bash(curl -H "x-api-key: sk-ant-a...kQz" https://api.anthropic.com/v1/messages)
@@ -88,7 +88,7 @@ Dry-run: 3 fixes planned (0 files modified).
 ### `agent-guard harden --dry-run --no-color`
 
 ```text
-agent-guard v0.2.0 — harden (dry-run)
+agent-guard v0.2.1 — harden (dry-run)
 Tools: claude
 
 [UPDATE] .gitignore — Add 5 missing secret protection rule(s) to .gitignore
@@ -149,7 +149,7 @@ By default, `scan` targets AI agent configs and `.env` files for fast, low-noise
 | `--max-transcripts <n\|all>` | Limit Claude Code session transcripts scanned to the `<n>` most recent files, or `all` for no limit (default: `all`) |
 | `--staged` | Scan all git staged files from the index (used by pre-commit hooks) |
 | `--all-files` | Scan all non-binary repository files instead of only AI agent configs & `.env` files |
-| `--shell-history` | Also scan Bash (including macOS `~/.bash_sessions/*.history` / `*.historynew`), Zsh (`$ZDOTDIR/.zsh_history` / `~/.zsh_history`, plus macOS `~/.zsh_sessions/*.history` / `*.historynew` and `$SHELL_SESSION_DIR`), Fish, and PowerShell `PSReadLine` history (reads last 1 MiB tail for large files, deduped per file; repeated secrets across files are grouped in terminal output while `--json` and `--sarif` retain every per-file finding) |
+| `--shell-history` | Also scan Bash (including macOS `~/.bash_sessions/*.history` / `*.historynew`), Zsh (`$ZDOTDIR/.zsh_history` / `~/.zsh_history`, plus macOS `~/.zsh_sessions/*.history` / `*.historynew` and `$SHELL_SESSION_DIR`), Fish, and PowerShell `PSReadLine` history (reads last 1 MiB tail for large files, deduped per file; repeated secrets across files are grouped in terminal output while `--json` and `--sarif` retain every per-file finding). Mutually exclusive with `--no-shell-history` and `--staged` |
 | `--no-shell-history` | Skip shell history scanning during `--global`. Mutually exclusive with `--shell-history` |
 | `--git-history` | Also scan recent git commits touching AI config and `.env` files |
 | `--max-commits <n>` | Max commits for `--git-history` (default: `50`) |
@@ -253,7 +253,7 @@ Manages a git `pre-commit` hook that runs `agent-guard scan --staged`. Resolves 
 
 Uses the composite action defined in [`action.yml`](action.yml). Available inputs: `path` (default `.`), `fail-on` (default `high`), `sarif-file` (default `''`), and `git-history` (default `'false'`).
 
-Pin security actions to an immutable release tag (`@v0.2.0`) or a full commit SHA rather than a moving branch like `@main`, so upstream branch changes cannot silently alter what executes in CI with access to your repository.
+Pin security actions to an immutable release tag (`@v0.2.1`) or a full commit SHA rather than a moving branch like `@main`, so upstream branch changes cannot silently alter what executes in CI with access to your repository.
 
 ```yaml
 name: agent-guard
@@ -278,7 +278,7 @@ jobs:
         id: guard
         continue-on-error: true
         # Prefer pinning to a full commit SHA in high-security repos
-        uses: LostBee/agent-guard@v0.2.0
+        uses: LostBee/agent-guard@v0.2.1
         with:
           path: '.'
           fail-on: 'high'
@@ -302,7 +302,7 @@ jobs:
 | :---: | :--- |
 | `0` | Clean scan (no findings `>= --fail-on`), successful `fix`/`harden`/`hook`, or `--help`/`--version` |
 | `1` | `scan` found at least one issue meeting or exceeding `--fail-on` |
-| `2` | Invalid CLI usage/unknown flag, missing target path, `--json` + `--sarif` together, hook `conflict` without `--force`, `hook` run outside a git repo, or non-interactive `fix` without `--yes`/`--dry-run` |
+| `2` | Invalid CLI usage/unknown flag, missing target path, mutually exclusive flags (`--json` + `--sarif`, `--transcripts` + `--no-transcripts`/`--staged`, `--shell-history` + `--no-shell-history`/`--staged`), hook `conflict` without `--force`, `hook` run outside a git repo, or non-interactive `fix` without `--yes`/`--dry-run` |
 
 > **Note:** `scan --global` includes Claude Code session transcripts and shell history by default, so it can exit `1` on findings in those files. Scripts running `scan --global` that only want config checks can pass `--no-transcripts --no-shell-history`.
 
