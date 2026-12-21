@@ -316,7 +316,16 @@ const CLI_FLAG_RE =
 const CLI_HEADER_FLAG_RE =
   /(?:^|[\s(\[;,])(?:-H|--header)(?:=|\s+)(?:\\?["'])\s*(X-API-Key|X-Auth-Token|Api-Key|Authorization)\s*:\s*(?:(?:Bearer|Basic|Token)\s+)?([^\s"'`\\)\]}]+)\s*(?:\\?["'])/gi;
 const GENERIC_SECRET_ASSIGN_RE =
-  /(?<![A-Za-z0-9_])([A-Za-z0-9_.-]{0,40}(?:API[_-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE[_-]?KEY|ACCESS[_-]?KEY|AUTH[_-]?KEY|CLIENT[_-]?SECRET|SIGNING[_-]?SECRET|ENCRYPTION[_-]?KEY|WEBHOOK[_-]?SECRET)[A-Za-z0-9_.-]{0,30})(?:\\?["'])?\s*(?:=|:)\s*(?:\\?"([^"\\\r\n]{16,})\\?"|'([^'\\\r\n]{16,})'|`([^`\\\r\n]{16,})`|([^\s"'`\\,;()\[\]{}<>]{16,}))/gi;
+  /(?<![A-Za-z0-9_])([A-Za-z0-9_.-]{0,40}(?:API[_-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|PRIVATE[_-]?KEY|ACCESS[_-]?KEY|AUTH[_-]?KEY|CLIENT[_-]?SECRET|SIGNING[_-]?SECRET|ENCRYPTION[_-]?KEY|WEBHOOK[_-]?SECRET)[A-Za-z0-9_.-]{0,30})(?:\\?["'])?\s*(?:=|:)\s*(?:\\?"([^"\\\r\n]{16,})\\?"|'([^'\\\r\n]{16,})'|`([^`\\\r\n]{16,})`|([^\s"'`\\,;()\[\]{}<>]{16,}))/gi;
+
+const PASSWORD_KEY_RE = /(?:^|[_.-])(?:PASSWORD|PASSWD|PASSPHRASE)(?:$|[_.-])/i;
+
+function isPasswordNamedKey(keyName: string): boolean {
+  const normalized = keyName
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2');
+  return PASSWORD_KEY_RE.test(normalized);
+}
 
 export const SECRET_DETECTOR_RULES: readonly SecretDetectorRule[] = [
   {
@@ -992,7 +1001,15 @@ export const SECRET_DETECTOR_RULES: readonly SecretDetectorRule[] = [
         if (val.startsWith('--') || (separator.trim().length === 0 && val.startsWith('-'))) {
           continue;
         }
-        if (isLikelyFalsePositive(val, { line, filePath: context.filePath, isProviderSpecific: false })) {
+        const allowWordSlug = isPasswordNamedKey(flagName) && !context.isExampleFile;
+        if (
+          isLikelyFalsePositive(val, {
+            line,
+            filePath: context.filePath,
+            isProviderSpecific: false,
+            allowWordSlug,
+          })
+        ) {
           continue;
         }
         if (shannonEntropy(val) < 3.2) {
@@ -1099,7 +1116,15 @@ export const SECRET_DETECTOR_RULES: readonly SecretDetectorRule[] = [
           }
         }
 
-        if (isLikelyFalsePositive(val, { line, filePath: context.filePath, isProviderSpecific: false })) {
+        const allowWordSlug = isPasswordNamedKey(keyName) && !context.isExampleFile;
+        if (
+          isLikelyFalsePositive(val, {
+            line,
+            filePath: context.filePath,
+            isProviderSpecific: false,
+            allowWordSlug,
+          })
+        ) {
           continue;
         }
 

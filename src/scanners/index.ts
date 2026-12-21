@@ -107,6 +107,14 @@ function isExistingDirectory(dirPath: string): boolean {
   }
 }
 
+function isExistingFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function isGlobalCodexAuthTarget(target: ScanTarget): boolean {
   if (!target.isGlobal) return false;
   const lower = toPosixPath(target.displayPath).toLowerCase();
@@ -507,7 +515,7 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
     };
 
     const targets = discoverLocalTargets(rootPath, warnings, { allFiles: options.allFiles });
-    let hasLocalNonExampleEnv = false;
+    const localNonExampleEnvFiles: string[] = [];
 
     for (const target of targets) {
       const baseName = path.basename(target.absolutePath);
@@ -612,7 +620,7 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
         }
 
         // Non-example .env file
-        hasLocalNonExampleEnv = true;
+        localNonExampleEnvFiles.push(target.displayPath);
         if (gitRoot && tracked) {
           findings.push({
             id: computeFindingId('AG-HYG-003', target.displayPath, target.displayPath, 0),
@@ -667,11 +675,19 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
     }
 
     // AG-HYG-004: Missing AI Agent .env Deny Protection
-    if (hasLocalNonExampleEnv) {
-      const hasClaudeDir = isExistingDirectory(path.join(rootPath, '.claude'));
-      const hasCursorDir = isExistingDirectory(path.join(rootPath, '.cursor'));
+    if (localNonExampleEnvFiles.length > 0) {
+      const hasClaudeMarker =
+        isExistingDirectory(path.join(rootPath, '.claude')) ||
+        isExistingFile(path.join(rootPath, 'CLAUDE.md')) ||
+        isExistingFile(path.join(rootPath, 'CLAUDE.local.md'));
+      const hasCursorMarker =
+        isExistingDirectory(path.join(rootPath, '.cursor')) ||
+        isExistingFile(path.join(rootPath, '.cursorrules'));
 
-      if (hasClaudeDir && !hasClaudeEnvDenyRules(rootPath)) {
+      const claudeProtected = hasClaudeEnvDenyRules(rootPath);
+      const cursorProtected = hasCursorEnvIgnore(rootPath);
+
+      if (hasClaudeMarker && !claudeProtected) {
         const settingsAbs = path.join(rootPath, '.claude', 'settings.json');
         findings.push({
           id: computeFindingId('AG-HYG-004', '.claude/settings.json', 'claude-env-deny', 0),
@@ -696,7 +712,7 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
         });
       }
 
-      if (hasCursorDir && !hasCursorEnvIgnore(rootPath)) {
+      if (hasCursorMarker && !cursorProtected) {
         const cursorIgnoreAbs = path.join(rootPath, '.cursorignore');
         findings.push({
           id: computeFindingId('AG-HYG-004', '.cursorignore', 'cursor-env-ignore', 0),
@@ -717,6 +733,35 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
           message:
             'A local .env file exists alongside .cursor/, but .cursorignore does not exclude .env files from AI indexing.',
           remediation: 'Run `agent-guard harden` to add `.env` rules to `.cursorignore`.',
+          autoFixable: false,
+        });
+      }
+
+      if (!hasClaudeMarker && !hasCursorMarker && !claudeProtected && !cursorProtected) {
+        const primaryEnv = localNonExampleEnvFiles[0]!;
+        const envList =
+          localNonExampleEnvFiles.length <= 3
+            ? localNonExampleEnvFiles.join(', ')
+            : `${localNonExampleEnvFiles.slice(0, 3).join(', ')} (+${localNonExampleEnvFiles.length - 3} more)`;
+        findings.push({
+          id: computeFindingId('AG-HYG-004', primaryEnv, 'ai-agent-env-deny', 0),
+          ruleId: 'AG-HYG-004',
+          ruleName: hyg004.ruleName,
+          provider: hyg004.provider,
+          category: 'config-hygiene',
+          severity: hyg004.severity,
+          confidence: 'high',
+          file: primaryEnv,
+          absolutePath: path.join(rootPath, primaryEnv),
+          sourceKind: 'env-file',
+          line: 1,
+          column: 1,
+          endColumn: 1,
+          maskedMatch: envList,
+          maskedSnippet: `${envList} readable by AI coding agents (no .claude/settings.json or .cursorignore rules)`,
+          message: `Local env file(s) (${envList}) exist with no AI agent deny/ignore protection (.claude/settings.json or .cursorignore); coding agents running in this repo can read them off disk.`,
+          remediation:
+            'Run `agent-guard harden` to add `.env` deny/ignore rules (`.claude/settings.json`, `.cursorignore`).',
           autoFixable: false,
         });
       }

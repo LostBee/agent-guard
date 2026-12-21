@@ -279,6 +279,30 @@ describe('Git hygiene and .env behavior', () => {
     }
   });
 
+  it('emits AG-HYG-004 for custom .env.* files even when no .claude/ or .cursor/ folder exists', async () => {
+    const tmp = createTempDir();
+    try {
+      initGitRepo(tmp.dir);
+      tmp.write('.gitignore', '.env.*\n');
+      tmp.write('AGENTS.md', '# Agents\n');
+      tmp.write('.env.hetzner', 'HETZNER_TOKEN=dummy\n');
+      tmp.write('.env.mail-credentials', 'SMTP_PASS=dummy\n');
+      gitCommitAll(tmp.dir, 'initial');
+
+      const before = await scan({ targetPath: tmp.dir });
+      const hyg004 = before.findings.filter((f) => f.ruleId === 'AG-HYG-004');
+      assert.equal(
+        hyg004.length,
+        1,
+        `Expected AG-HYG-004 for unprotected .env.hetzner/.env.mail-credentials, got: ${JSON.stringify(before.findings)}`,
+      );
+      assert.ok(hyg004[0]?.message.includes('.env.hetzner'));
+      assert.ok(hyg004[0]?.message.includes('.env.mail-credentials'));
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
   it('emits AG-HYG-003 and secret findings for git-tracked .env', async () => {
     const tmp = createTempDir();
     try {

@@ -2,10 +2,12 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
   analyzeEnvDrift,
+  discoverLocalTargets,
   parseJsonc,
   safeReadTextFile,
   toPosixRelative,
 } from '../scanners/index.js';
+import { isBakFile, isEnvExampleFile } from '../scanners/targets.js';
 import {
   VERSION,
   type HardenAction,
@@ -139,14 +141,44 @@ export function resolveHardenTools(rootPath: string, requested?: HardenTool[]): 
     detected.push('windsurf');
   }
 
-  if (
-    pathExists(path.join(rootPath, '.codex')) ||
-    pathExists(path.join(rootPath, 'AGENTS.md'))
-  ) {
+  if (pathExists(path.join(rootPath, '.codex'))) {
     detected.push('codex');
   }
 
-  return detected.length > 0 ? detected : ['claude', 'cursor'];
+  // AGENTS.md is a cross-agent standard (Claude Code, Cursor, Codex, etc.), not Codex-only.
+  // When no tool-specific config markers exist, harden the default cross-tool set.
+  if (detected.length === 0) {
+    return pathExists(path.join(rootPath, 'AGENTS.md'))
+      ? ['claude', 'cursor', 'codex']
+      : ['claude', 'cursor'];
+  }
+
+  return detected;
+}
+
+const STANDARD_COVERED_ENV_RE =
+  /^(?:.*\/)?\.env(?:\.(?:local|development(?:\..*)?|production(?:\..*)?|staging(?:\..*)?|test\.local|secret.*))?$/i;
+
+function discoverCustomEnvDenyRules(rootPath: string): string[] {
+  const targets = discoverLocalTargets(rootPath);
+  const extra: string[] = [];
+  const seen = new Set<string>();
+
+  for (const target of targets) {
+    if (target.sourceKind !== 'env-file') continue;
+    const baseName = path.basename(target.absolutePath);
+    if (isBakFile(baseName) || isEnvExampleFile(baseName)) continue;
+    if (STANDARD_COVERED_ENV_RE.test(target.displayPath)) continue;
+
+    for (const rule of [`Read(${target.displayPath})`, `Edit(${target.displayPath})`]) {
+      if (!seen.has(rule)) {
+        seen.add(rule);
+        extra.push(rule);
+      }
+    }
+  }
+
+  return extra;
 }
 
 function hardenLineFile(
@@ -242,9 +274,10 @@ function hardenClaudeSettings(
   const absolutePath = path.join(rootPath, '.claude', 'settings.json');
   const displayPath = toPosixRelative(rootPath, absolutePath);
   const exists = fs.existsSync(absolutePath);
+  const customEnvRules = discoverCustomEnvDenyRules(rootPath);
   const requiredRules = strict
-    ? [...CLAUDE_DENY_RULES, ...CLAUDE_STRICT_DENY_RULES]
-    : [...CLAUDE_DENY_RULES];
+    ? [...CLAUDE_DENY_RULES, ...customEnvRules, ...CLAUDE_STRICT_DENY_RULES]
+    : [...CLAUDE_DENY_RULES, ...customEnvRules];
 
   if (!exists) {
     const doc = {

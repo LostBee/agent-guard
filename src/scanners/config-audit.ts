@@ -35,7 +35,16 @@ const ENV_VAR_REF_RE =
  * Use `isSecretEnvKey()` to also split camelCase boundaries before testing.
  */
 export const SECRET_ENV_KEY_RE =
-  /(?:^|[_.-])(?:API[_-]?KEY|APIKEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE[_-]?KEY|ACCESS[_-]?KEY|AUTH[_-]?KEY|AUTH[_-]?TOKEN|CLIENT[_-]?SECRET|SIGNING[_-]?SECRET|ENCRYPTION[_-]?KEY|WEBHOOK[_-]?SECRET|BEARER|CREDENTIAL|CREDENTIALS|DATABASE[_-]?URL|CONNECTION[_-]?STRING)(?:$|[_.-])/i;
+  /(?:^|[_.-])(?:API[_-]?KEY|APIKEY|SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|PRIVATE[_-]?KEY|ACCESS[_-]?KEY|AUTH[_-]?KEY|AUTH[_-]?TOKEN|CLIENT[_-]?SECRET|SIGNING[_-]?SECRET|ENCRYPTION[_-]?KEY|WEBHOOK[_-]?SECRET|BEARER|CREDENTIAL|CREDENTIALS|DATABASE[_-]?URL|CONNECTION[_-]?STRING)(?:$|[_.-])/i;
+
+const PASSWORD_ENV_KEY_RE = /(?:^|[_.-])(?:PASSWORD|PASSWD|PASSPHRASE)(?:$|[_.-])/i;
+
+function isPasswordEnvKey(key: string): boolean {
+  const normalized = key
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2');
+  return PASSWORD_ENV_KEY_RE.test(normalized);
+}
 
 const CLI_SECRET_FLAG_RE =
   /^(?:--(?:token|api-key|apikey|password|passwd|secret|auth-token|access-token|bearer|key)|-[kptH])$/i;
@@ -105,6 +114,7 @@ export function isHardcodedMcpEnvSecret(
     !isLikelyFalsePositive(val, {
       line: `${key}=${val}`,
       filePath: context.filePath,
+      allowWordSlug: isPasswordEnvKey(key) && !context.isExampleFile,
     })
   ) {
     return true;

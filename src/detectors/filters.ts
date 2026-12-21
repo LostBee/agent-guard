@@ -1,4 +1,4 @@
-import { shannonEntropy } from './entropy.js';
+import { isHexString, shannonEntropy } from './entropy.js';
 
 const INLINE_IGNORE_RE = /agent-guard[:-]ignore/i;
 
@@ -108,6 +108,22 @@ export function isEnvVarOrTemplateRef(value: string): boolean {
   return false;
 }
 
+function countCharClasses(segment: string): number {
+  let classes = 0;
+  if (/[a-z]/.test(segment)) classes += 1;
+  if (/[A-Z]/.test(segment)) classes += 1;
+  if (/[0-9]/.test(segment)) classes += 1;
+  if (/[^A-Za-z0-9]/.test(segment)) classes += 1;
+  return classes;
+}
+
+function isRandomHighEntropySegment(segment: string): boolean {
+  if (segment.length >= 32 && isHexString(segment) && shannonEntropy(segment) >= 3.0) {
+    return true;
+  }
+  return segment.length >= 16 && countCharClasses(segment) >= 2 && shannonEntropy(segment) >= 3.5;
+}
+
 export function isUniformCaseWordSlug(value: string): boolean {
   return LOWER_ALPHA_SLUG_RE.test(value) || UPPER_ALPHA_SLUG_RE.test(value);
 }
@@ -123,12 +139,21 @@ export function containsPlaceholderVocabulary(
     }
   }
 
-  // Word-level placeholder signals on explicit delimiter boundaries
-  const words = lower.split(/[-_.\s:/]+/);
-  for (const word of words) {
-    if (word.length > 0 && PLACEHOLDER_WORDS.has(word)) {
-      return true;
+  // Word-level placeholder signals on explicit delimiter boundaries.
+  // Skip word-level suppression if another segment is long and random
+  // (e.g. "HERE_<40 random chars>"), so real vendor/prefixed keys are not missed.
+  const rawTokens = value.split(/[-_.\s:/]+/).filter((token) => token.length > 0);
+  let hasPlaceholderWord = false;
+  let hasRandomSegment = false;
+  for (const token of rawTokens) {
+    if (PLACEHOLDER_WORDS.has(token.toLowerCase())) {
+      hasPlaceholderWord = true;
+    } else if (isRandomHighEntropySegment(token)) {
+      hasRandomSegment = true;
     }
+  }
+  if (hasPlaceholderWord && !hasRandomSegment) {
+    return true;
   }
 
   // For non-provider-specific purely alphabetic values (no digits/symbols),
@@ -150,7 +175,12 @@ export function containsPlaceholderVocabulary(
 
 export function isLikelyFalsePositive(
   value: string,
-  options?: { line?: string; filePath?: string; isProviderSpecific?: boolean },
+  options?: {
+    line?: string;
+    filePath?: string;
+    isProviderSpecific?: boolean;
+    allowWordSlug?: boolean;
+  },
 ): boolean {
   if (options?.line !== undefined && hasInlineIgnore(options.line)) {
     return true;
@@ -197,8 +227,9 @@ export function isLikelyFalsePositive(
   }
 
   // 4b. Uniform-case alphabetic kebab/snake-case slugs (e.g. "replace-with-openrouter-key",
-  // "GENERATE_RANDOM_STRING") are not random credentials for generic/heuristic detectors.
-  if (!options?.isProviderSpecific && isUniformCaseWordSlug(trimmed)) {
+  // "GENERATE_RANDOM_STRING") are not random credentials for generic/heuristic detectors,
+  // unless the caller opts in to allow passphrases (e.g. password keys outside example files).
+  if (!options?.isProviderSpecific && !options?.allowWordSlug && isUniformCaseWordSlug(trimmed)) {
     return true;
   }
 

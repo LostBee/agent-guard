@@ -34,7 +34,7 @@ Verbatim output captured against a disposable repository containing a synthetic 
 ### `agent-guard scan . --no-color`
 
 ```text
-agent-guard v0.1.0 — offline AI agent secret & config audit
+agent-guard v0.1.3 — offline AI agent secret & config audit
 
 .claude/settings.local.json
   CRITICAL  L4:34   AG-CFG-001  Anthropic API / Claude Code OAuth Key hardcoded in Claude permissions.allow[0] (sk-ant-a...kQz).
@@ -65,7 +65,7 @@ Tip: 3 issues are auto-fixable. Run 'agent-guard fix --dry-run' to preview or 'a
 ### `agent-guard fix --dry-run --no-color`
 
 ```text
-agent-guard v0.1.0 — fix (dry-run)
+agent-guard v0.1.3 — fix (dry-run)
 
 [PLANNED] .claude/settings.local.json AG-CFG-001 (allowlist-remove) — Remove permissions.allow[0] containing hardcoded secret
   Before: Bash(curl -H "x-api-key: sk-ant-a...kQz" https://api.anthropic.com/v1/messages)
@@ -88,7 +88,7 @@ Dry-run: 3 fixes planned (0 files modified).
 ### `agent-guard harden --dry-run --no-color`
 
 ```text
-agent-guard v0.1.0 — harden (dry-run)
+agent-guard v0.1.3 — harden (dry-run)
 Tools: claude
 
 [UPDATE] .gitignore — Add 5 missing secret protection rule(s) to .gitignore
@@ -202,7 +202,7 @@ Manages a git `pre-commit` hook that runs `agent-guard scan --staged`. Resolves 
 ### Scan Targets
 
 - **Local repository (default):** `.claude/` (`settings.local.json`, `settings.json`, `mcp.json`, `*.json`, and `hooks/**`, `commands/**`, `agents/**`), `CLAUDE.md`, `CLAUDE.local.md`, `.cursor/` (`mcp.json`, `*.json`, `rules/**`), `.cursorrules`, `.codex/` (`config.toml`, `*.json`, `*.env*`), `AGENTS.md`, `.windsurf/` (`mcp.json`, `rules/**`, `*.json`), `.windsurfrules`, `.mcp.json`, `mcp.json`, `.vscode/mcp.json`, `.github/copilot-instructions.md`, and `.env` / `.env.*` (root and depth `<= 2`).
-  - Properly gitignored `.env` files are not flagged line-by-line as secret leaks; instead, `AG-HYG-004` warns if `.claude/` or `.cursor/` lacks `.env` deny/ignore protection.
+  - Properly gitignored `.env*` files are not flagged line-by-line as secret leaks; instead, `AG-HYG-004` warns if the repo lacks AI agent `.env` deny/ignore protection (`.claude/settings.json` / `.cursorignore`).
   - Git-tracked `.env` files trigger `AG-HYG-003` (`critical`) and are scanned line by line.
   - `.env.example` / `.env.sample` / `.env.template` are scanned for real-looking values (`AG-HYG-005`).
 - **Full repository (`--all-files`):** Scans all non-binary files in the repository in addition to AI-config and `.env` checks.
@@ -220,7 +220,7 @@ Manages a git `pre-commit` hook that runs `agent-guard scan --staged`. Resolves 
   - `AG-HYG-001`: `.claude/settings.local.json` tracked in git
   - `AG-HYG-002`: `.claude/settings.local.json` exists in a git repo and is not gitignored
   - `AG-HYG-003`: Non-example `.env` file tracked in git
-  - `AG-HYG-004`: `.env` exists alongside `.claude/` or `.cursor/` without deny/ignore protection
+  - `AG-HYG-004`: Local `.env*` file(s) exist without AI agent deny/ignore protection (`.claude/settings.json` / `.cursorignore`)
   - `AG-HYG-005`: Real-looking secret inside `.env.example` / `.env.sample` / `.env.template` (`high` for known provider/structural secret formats; `medium` for generic heuristic matches)
   - `AG-HYG-006`: `~/.codex/auth.json` has overly permissive POSIX file permissions (group/other readable)
 
@@ -246,7 +246,7 @@ Manages a git `pre-commit` hook that runs `agent-guard scan --staged`. Resolves 
 
 Uses the composite action defined in [`action.yml`](action.yml). Available inputs: `path` (default `.`), `fail-on` (default `high`), `sarif-file` (default `''`), and `git-history` (default `'false'`).
 
-Pin security actions to an immutable release tag (`@v0.1.2`) or a full commit SHA rather than a moving branch like `@main`, so upstream branch changes cannot silently alter what executes in CI with access to your repository.
+Pin security actions to an immutable release tag (`@v0.1.3`) or a full commit SHA rather than a moving branch like `@main`, so upstream branch changes cannot silently alter what executes in CI with access to your repository.
 
 ```yaml
 name: agent-guard
@@ -271,7 +271,7 @@ jobs:
         id: guard
         continue-on-error: true
         # Prefer pinning to a full commit SHA in high-security repos
-        uses: LostBee/agent-guard@v0.1.2
+        uses: LostBee/agent-guard@v0.1.3
         with:
           path: '.'
           fail-on: 'high'

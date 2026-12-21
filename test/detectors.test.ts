@@ -434,6 +434,43 @@ describe('False-positive suppression', () => {
       realGeneric.some((d) => d.ruleId === 'AG-SEC-021'),
       'Real high-entropy generic secret must still be detected',
     );
+
+    // Real key prefixed with a placeholder word (e.g. HERE_<random 40 chars>) must NOT be suppressed
+    const herePrefixedSecret = `HERE_${SYNTHETIC.genericSecret()}x9K2mPq7vL4w`;
+    const realHerePrefixed = detectSecretsInLine(
+      `MAPS_API_KEY=${herePrefixedSecret}`,
+      2,
+      { filePath: '.env', sourceKind: 'env-file' },
+    );
+    assert.ok(
+      realHerePrefixed.some((d) => d.ruleId === 'AG-SEC-021'),
+      'HERE_<random 40 chars> must not be suppressed by placeholder word matching',
+    );
+
+    // Diceware-style passphrase on a password key outside example files must still be detected,
+    // while example-file placeholders and password placeholders remain suppressed
+    const diceware = detectSecretsInLine(
+      'DB_PASSWORD=velvet-quartz-falcon-prism',
+      2,
+      { filePath: '.env', sourceKind: 'env-file' },
+    );
+    assert.ok(
+      diceware.some((d) => d.ruleId === 'AG-SEC-021'),
+      'High-entropy Diceware passphrase on PASSWORD key in non-example file must be detected',
+    );
+    assert.equal(
+      detectSecretsInLine('DB_PASSWORD=replace-with-db-password', 2, {
+        filePath: '.env',
+        sourceKind: 'env-file',
+      }).length,
+      0,
+      'Placeholder password must still be suppressed',
+    );
+    assert.equal(
+      detectSecretsInLine('DB_PASSWORD=velvet-quartz-falcon-prism', 2, envCtx).length,
+      0,
+      'Uniform-case alpha slug in .env.example remains suppressed',
+    );
   });
 
   it('suppresses optional chaining, .astro/.vue/.svelte expressions, and LLM token metrics', () => {

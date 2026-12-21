@@ -489,6 +489,39 @@ describe('harden', () => {
       tmp.cleanup();
     }
   });
+
+  it('harden treats AGENTS.md as cross-agent (not Codex-only) and denies custom .env.* files', async () => {
+    const tmp = createTempDir();
+    try {
+      tmp.write('AGENTS.md', '# Agents\n');
+      tmp.write('.env.hetzner', 'HETZNER_TOKEN=dummy\n');
+      tmp.write('.env.mail-credentials', 'SMTP_PASS=dummy\n');
+      tmp.write('.env.example', 'HETZNER_TOKEN=replace-with-token\n');
+
+      const res = await harden({ targetPath: tmp.dir });
+      assert.deepEqual(res.tools, ['claude', 'cursor', 'codex']);
+      assert.ok(existsSync(path.join(tmp.dir, '.claude', 'settings.json')));
+      assert.ok(existsSync(path.join(tmp.dir, '.cursorignore')));
+
+      const settings = JSON.parse(
+        readFileSync(path.join(tmp.dir, '.claude', 'settings.json'), 'utf8'),
+      ) as { permissions: { deny: string[] } };
+      assert.ok(settings.permissions.deny.includes('Read(.env.hetzner)'));
+      assert.ok(settings.permissions.deny.includes('Edit(.env.hetzner)'));
+      assert.ok(settings.permissions.deny.includes('Read(.env.mail-credentials)'));
+      assert.ok(settings.permissions.deny.includes('Edit(.env.mail-credentials)'));
+      assert.ok(
+        !settings.permissions.deny.some((rule) => rule.includes('.env.example')),
+        '.env.example must remain readable',
+      );
+
+      // Idempotent on second run
+      const second = await harden({ targetPath: tmp.dir });
+      assert.ok(second.actions.every((a) => a.kind === 'noop'));
+    } finally {
+      tmp.cleanup();
+    }
+  });
 });
 
 describe('manageHook', () => {
