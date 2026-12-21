@@ -14,9 +14,11 @@ export interface ScanCommand {
   global: boolean;
   transcripts: boolean;
   noTranscripts: boolean;
+  maxTranscripts?: number;
   staged: boolean;
   allFiles: boolean;
   shellHistory: boolean;
+  noShellHistory: boolean;
   gitHistory: boolean;
   maxCommits: number;
   json: boolean;
@@ -105,12 +107,14 @@ export function getHelpText(): string {
     '  hook     Manage git pre-commit hook running `agent-guard scan --staged`',
     '',
     'Scan Options:',
-    '  -g, --global              Also scan global user configs (~/.claude, ~/.cursor, ~/.codex, ~/.windsurf, Claude Desktop; includes Claude session transcripts unless --no-transcripts)',
-    '  --transcripts             Scan Claude Code session transcripts under ~/.claude/projects/**/*.jsonl (#95680)',
+    '  -g, --global              Also scan global user configs (~/.claude, ~/.cursor, ~/.codex, ~/.windsurf, Claude Desktop; includes Claude session transcripts unless --no-transcripts and shell history unless --no-shell-history)',
+    '  --transcripts             Scan Claude Code session transcripts (~/.claude/projects/**/*.jsonl) alongside the local scan without --global (#95680)',
     '  --no-transcripts          Skip session transcripts during --global',
+    '  --max-transcripts <n|all> Limit Claude session transcript files scanned, newest first (default: all)',
     '  --staged                  Scan all git staged files (for pre-commit hooks)',
     '  --all-files               Scan all non-binary repository files instead of only AI agent configs & .env files',
-    '  --shell-history           Also scan Bash, Zsh (including macOS ~/.zsh_sessions/), Fish, and PowerShell PSReadLine history',
+    '  --shell-history           Also scan Bash (~/.bash_sessions/), Zsh ($ZDOTDIR, ~/.zsh_sessions/), Fish, and PowerShell PSReadLine history',
+    '  --no-shell-history        Skip shell history during --global',
     '  --git-history             Also scan recent git commits touching AI config & .env files',
     '  --max-commits <n>         Max commits for --git-history (default: 50)',
     '  --json                    Output structured JSON',
@@ -187,6 +191,7 @@ function parseScanArgs(rest: readonly string[]): ParseResult {
     staged: false,
     allFiles: false,
     shellHistory: false,
+    noShellHistory: false,
     gitHistory: false,
     maxCommits: 50,
     json: false,
@@ -236,6 +241,32 @@ function parseScanArgs(rest: readonly string[]): ParseResult {
           }
           cmd.noTranscripts = true;
           break;
+        case '--max-transcripts': {
+          const val = readOptionValue(rest, i, '--max-transcripts', inlineValue);
+          if (!val.ok) {
+            return val;
+          }
+          i = val.nextIndex;
+          if (val.value.toLowerCase() === 'all') {
+            cmd.maxTranscripts = undefined;
+            break;
+          }
+          if (!/^\d+$/.test(val.value)) {
+            return {
+              ok: false,
+              error: `Invalid --max-transcripts value "${val.value}". Expected a positive integer or "all".`,
+            };
+          }
+          const parsed = Number.parseInt(val.value, 10);
+          if (!Number.isSafeInteger(parsed) || parsed < 1) {
+            return {
+              ok: false,
+              error: `Invalid --max-transcripts value "${val.value}". Expected a positive integer or "all".`,
+            };
+          }
+          cmd.maxTranscripts = parsed;
+          break;
+        }
         case '--staged':
           if (inlineValue !== undefined) {
             return { ok: false, error: `Option ${flag} does not accept a value.` };
@@ -253,6 +284,12 @@ function parseScanArgs(rest: readonly string[]): ParseResult {
             return { ok: false, error: `Option ${flag} does not accept a value.` };
           }
           cmd.shellHistory = true;
+          break;
+        case '--no-shell-history':
+          if (inlineValue !== undefined) {
+            return { ok: false, error: `Option ${flag} does not accept a value.` };
+          }
+          cmd.noShellHistory = true;
           break;
         case '--git-history':
           if (inlineValue !== undefined) {
@@ -342,6 +379,18 @@ function parseScanArgs(rest: readonly string[]): ParseResult {
 
   if (cmd.transcripts && cmd.noTranscripts) {
     return { ok: false, error: 'Options --transcripts and --no-transcripts are mutually exclusive.' };
+  }
+
+  if (cmd.shellHistory && cmd.noShellHistory) {
+    return { ok: false, error: 'Options --shell-history and --no-shell-history are mutually exclusive.' };
+  }
+
+  if (cmd.transcripts && cmd.staged) {
+    return { ok: false, error: 'Options --transcripts and --staged are mutually exclusive.' };
+  }
+
+  if (cmd.shellHistory && cmd.staged) {
+    return { ok: false, error: 'Options --shell-history and --staged are mutually exclusive.' };
   }
 
   return { ok: true, command: cmd };
