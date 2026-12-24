@@ -1,5 +1,7 @@
 # agent-guard
 
+[![Reviewed by HOL Guard](https://img.shields.io/badge/HOL_Guard%20|%20agent_guard_command_protection-2E5AAC?logo=shield&logoColor=white)](https://hol.org/guard/extensions/command.agent-guard)
+
 Offline CLI, Git pre-commit hook, and GitHub Action that detects and automatically remediates plaintext secrets leaked in AI coding agent configs (`.claude/`, `.cursor/`, `.codex/`, `.windsurf/`, `mcp.json`, Claude Desktop, `.env*`, git history, and shell history). Remediation rewrites JSON with indentation and line endings preserved, saves out-of-tree backups before editing, and emits a `COMMENTS_STRIPPED` warning if JSONC comments are removed.
 
 **0 runtime dependencies · 100% offline · 0 telemetry · Node >=20 (Windows / macOS / Linux)**
@@ -295,6 +297,12 @@ jobs:
         if: steps.guard.outcome == 'failure'
         run: exit 1
 ```
+
+## HOL Guard Extension
+
+[HOL Guard](https://hol.org/guard) checks what an AI agent is about to run. Its [`command.agent-guard` extension](https://hol.org/guard/extensions/command.agent-guard) asks you before an agent runs an `agent-guard` command that changes files: `fix --yes`, `harden`, `hook install`, or `hook uninstall`.
+
+The extension is a community contribution and is off until you turn it on in a HOL Guard version that includes it. See [`integrations/hol-guard`](integrations/hol-guard/README.md) for setup, coverage, and known gaps.
 
 ## Exit Codes
 
