@@ -1,0 +1,38 @@
+{
+  "schemaVersion": "guard.cli-surface.v1",
+  "flags": ["--help", "-h", "--version", "-v"],
+  "commands": [
+    {
+      "path": ["scan"],
+      "flags": ["--global", "-g", "--transcripts", "--no-transcripts", "--staged", "--all-files", "--shell-history", "--no-shell-history", "--git-history", "--json", "--sarif", "--quiet", "-q", "--no-color", "--help", "-h"],
+      "optionsWithValues": ["--max-transcripts", "--max-commits", "--fail-on"],
+      "description": "Read-only audit of AI agent configs, .env files, and optionally transcripts, shell history and git history for plaintext secrets. Findings are masked in output."
+    },
+    {
+      "path": ["fix"],
+      "flags": ["--dry-run", "--yes", "-y", "--no-backup", "--parameterize-allowlist", "--global", "-g", "--json", "--no-color", "--help", "-h"],
+      "description": "Remove or parameterize leaked secrets in .claude/settings*.json and MCP configs. Writes files only with --yes (or an interactive confirmation); --dry-run previews."
+    },
+    {
+      "path": ["harden"],
+      "flags": ["--dry-run", "--strict", "--json", "--no-color", "--help", "-h"],
+      "optionsWithValues": ["--tools"],
+      "description": "Add .claude/settings.json deny rules, .cursorignore, .codeiumignore and .gitignore entries; --dry-run previews."
+    },
+    {
+      "path": ["hook", "install"],
+      "flags": ["--force", "--json", "--no-color", "--help", "-h"],
+      "description": "Install or chain a git pre-commit hook running agent-guard scan --staged; --force replaces an existing hook after a backup."
+    },
+    {
+      "path": ["hook", "uninstall"],
+      "flags": ["--json", "--no-color", "--help", "-h"],
+      "description": "Remove the agent-guard pre-commit hook."
+    },
+    {
+      "path": ["hook", "status"],
+      "flags": ["--json", "--no-color", "--help", "-h"],
+      "description": "Report pre-commit hook status (read-only)."
+    }
+  ]
+}

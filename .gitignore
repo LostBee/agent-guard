@@ -11,3 +11,9 @@ Thumbs.db
 !.env.example
 !.env.sample
 !.env.template
+.venv-hol/
+__pycache__/
+# Written by integrations/hol-guard/build_extension.py; the published copies live in hol-guard.
+integrations/hol-guard/contributions/
+integrations/hol-guard/tests/
+integrations/hol-guard/contracts/
