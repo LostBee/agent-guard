@@ -33,6 +33,9 @@ from codex_plugin_scanner.guard.extension_builder.native_source_compiler import 
 HERE = Path(__file__).resolve().parent
 EXT = "command.agent-guard"
 VERSION = "1.0.0"
+# HOL keeps the extension version and introduced_version, and raises the rule version when an
+# existing rule's coverage changes.
+RULE_VERSION = "1.1.0"
 HOMEPAGE = "https://github.com/LostBee/agent-guard"
 README = HOMEPAGE + "#readme"
 PACKAGE = "@lostbee/agent-guard"
@@ -40,7 +43,17 @@ BIN = "agent-guard"
 # Published npm versions, from `npm view @lostbee/agent-guard versions`. HOL's
 # versioned-package-subcommand.v1 rejects scoped names, so pinned spellings are listed.
 PUBLISHED_VERSIONS = ["0.0.0-stage", "0.1.2", "0.1.3", "0.2.0", "0.2.1"]
-PACKAGE_NAMES = [PACKAGE, PACKAGE + "@latest", *(f"{PACKAGE}@{v}" for v in PUBLISHED_VERSIONS)]
+# `npx github:LostBee/agent-guard` and its shorthand run the default branch from GitHub. Guard
+# lowercases arguments before matching. Forms with a branch or tag (`#v0.2.1`) are a known gap.
+GITHUB_NAMES = ["github:lostbee/agent-guard", "lostbee/agent-guard"]
+PACKAGE_NAMES = [
+    PACKAGE,
+    PACKAGE + "@latest",
+    *(f"{PACKAGE}@{v}" for v in PUBLISHED_VERSIONS),
+    *GITHUB_NAMES,
+]
+# HOL's directory export (scripts/export_extension_directory.py) refuses larger source files.
+MAX_SOURCE_BYTES = 1_048_576
 
 EXECUTABLES = ["agent-guard", "agent-guard.cmd", "agent-guard.exe"]
 HELP_FLAGS = ["--help", "-h"]
@@ -119,12 +132,12 @@ def via_runner(subcommands, required=(), options=(), interspersed=(), in_all=Fal
                 "leading_options_with_values": RUNNER_OPTIONS,
                 "options_with_values": list(options),
                 "paths": [
-                    [*prefix, *lead, name, *sep, *words]
+                    # Guard drops the first `--`, so `npx -- pkg fix` and `npx pkg -- fix` match the
+                    # plain path. The path with `--` is for a second one: `npx -- pkg -- fix`.
+                    [*prefix, name, *sep, *words]
                     for words in alternatives
                     for name in (*PACKAGE_NAMES, BIN)
-                    for lead in ([], ["--"])
                     for sep in ([], ["--"])
-                    if not (lead and sep)
                 ],
                 "required_flags": list(required),
                 "required_flags_in_all_arguments": in_all,
@@ -183,7 +196,7 @@ def hook_paths(action):
 
 def hook_rule_matcher(action):
     return any_of(
-        both(["hook", action], [[]], interspersed=HOOK_FLAGS),
+        direct(["hook", action], interspersed=HOOK_FLAGS),
         via_runner(hook_paths(action), interspersed=HOOK_FLAGS),
     )
 
@@ -291,7 +304,7 @@ def build_source():
             "example_command": r["example"],
             "family": None,
             "fixed_reason": None,
-            "implementation_version": VERSION,
+            "implementation_version": RULE_VERSION,
             "implied_permissions": [],
             "introduced_version": VERSION,
             "label": r["label"],
@@ -311,7 +324,7 @@ def build_source():
             "permission_id": pid,
             "risk_classes": r["risk_classes"],
             "rule_id": f"{EXT}.{r['key']}",
-            "rule_version": VERSION,
+            "rule_version": RULE_VERSION,
             "safe_variants": [
                 {"variant_id": vid, "title": title, "matcher": m} for vid, title, m in r["safe"]
             ],
@@ -332,10 +345,12 @@ def build_source():
                 "`harden` edits agent permission and ignore files, `hook uninstall` removes the secret-scanning "
                 "pre-commit hook, and `hook install` writes, chains into or (with `--force`) replaces the pre-commit hook. Read-only `scan`, "
                 "`hook status`, `--help`, `--version` and `--dry-run` previews are not flagged. Package-runner "
-                "launches match `@lostbee/agent-guard`, `@latest`, each version published up to 0.2.1, and "
-                "`--package @lostbee/agent-guard agent-guard`. Known gaps: a version pinned by name after 0.2.1 "
-                "is not matched until this extension lists it, and a `bun exec \"agent-guard ...\"` shell "
-                "string is not parsed (Guard's review floor for unmodeled commands still applies)."
+                "launches match `@lostbee/agent-guard`, `@latest`, each version published up to 0.2.1, "
+                "`github:LostBee/agent-guard`, `LostBee/agent-guard`, and `--package @lostbee/agent-guard "
+                "agent-guard`. Known gaps: a version pinned by name after 0.2.1 is not matched until this "
+                "extension lists it, a GitHub launch pinned to a branch or tag is not matched, and a "
+                "`bun exec \"agent-guard ...\"` shell string is not parsed (Guard's review floor for unmodeled "
+                "commands still applies)."
             ),
             "ecosystem_ids": ["agent-guard"],
             "executables": ["agent-guard"],
@@ -564,6 +579,37 @@ CASES = [
     case("scan-staged", "agent-guard scan --staged --fail-on high", "fix-apply"),
     case("version", "agent-guard --version", "fix-apply"),
     case("unrelated-echo", "echo agent-guard fix --yes", "fix-apply", action="allow"),
+    # Launched from GitHub, as agent-guard's README shows.
+    case("fix-yes-npx-github", "npx github:LostBee/agent-guard fix --yes", "fix-apply", segments=[0]),
+    case("fix-yes-npx-github-lowercase", "npx -y github:lostbee/agent-guard fix --yes", "fix-apply", segments=[0]),
+    case("fix-y-npx-github-shorthand", "npx LostBee/agent-guard fix -y", "fix-apply", segments=[0]),
+    case("fix-yes-pnpm-dlx-github", "pnpm dlx github:LostBee/agent-guard fix --yes", "fix-apply", segments=[0]),
+    case("fix-yes-npm-exec-github-sep", "npm exec github:LostBee/agent-guard -- fix --yes", "fix-apply",
+         segments=[0]),
+    case("fix-yes-npx-package-github-bin", "npx --package github:LostBee/agent-guard agent-guard fix --yes",
+         "fix-apply", segments=[0]),
+    case("fix-yes-npx-github-terminator-dry-run", "npx github:LostBee/agent-guard fix --yes -- --dry-run",
+         "fix-apply", segments=[0]),
+    case("fix-yes-npx-github-dry-run", "npx github:LostBee/agent-guard fix --yes --dry-run", "fix-apply"),
+    case("fix-yes-npx-github-help", "npx github:LostBee/agent-guard fix --yes --help", "fix-apply"),
+    case("fix-chain-github-preview-then-write",
+         "npx github:LostBee/agent-guard fix --yes --dry-run && npx github:LostBee/agent-guard fix --yes",
+         "fix-apply", segments=[1]),
+    case("harden-npx-github", "npx github:LostBee/agent-guard harden", "harden", segments=[0]),
+    case("harden-npx-github-dry-run", "npx github:LostBee/agent-guard harden --dry-run", "harden"),
+    case("hook-install-bunx-github", "bunx github:LostBee/agent-guard hook install", "hook-install", segments=[0]),
+    case("hook-install-npx-github-sep-force", "npx github:LostBee/agent-guard -- hook --force install",
+         "hook-install", segments=[0]),
+    case("hook-uninstall-npx-github", "npx github:LostBee/agent-guard hook uninstall", "hook-uninstall",
+         segments=[0]),
+    case("hook-status-npx-github", "npx github:LostBee/agent-guard hook status", "hook-uninstall"),
+    case("scan-npx-github", "npx github:LostBee/agent-guard scan", "fix-apply"),
+    case("fix-yes-npx-other-github-repo", "npx github:someone-else/agent-guard fix --yes", "fix-apply"),
+    # Known gap: a GitHub launch pinned to a branch or tag. Guard's floor still asks for review.
+    case("fix-yes-npx-github-tag-gap", "npx github:LostBee/agent-guard#v0.2.1 fix --yes", "fix-apply"),
+    # A `--` before the package and another before agent-guard's words.
+    case("fix-yes-npx-double-sep", f"npx -- {PACKAGE} -- fix --yes", "fix-apply", segments=[0]),
+    case("hook-install-npx-lead-sep", f"npx -- {PACKAGE} hook install", "hook-install", segments=[0]),
     # Known gap: `bun exec` runs its operand as a Bun Shell string, which this extension does not
     # parse. Guard's floor for unmodeled commands still asks for review.
     case("bun-exec-string-gap", 'bun exec "agent-guard fix --yes"', "fix-apply"),
@@ -579,6 +625,11 @@ def main() -> int:
         "trust": _trust_map(),
         "base": "packaged",
     }
+    source_text = canonical_json(source)
+    size = len(source_text.encode("utf-8"))
+    if size > MAX_SOURCE_BYTES:
+        print(f"source is {size} bytes; HOL accepts at most {MAX_SOURCE_BYTES}", file=sys.stderr)
+        return 1
     compile_source(build)
     fixture = {"schema": "guard.command-extension-fixtures.v1", "build": build, "cases": CASES}
     try:
@@ -593,7 +644,7 @@ def main() -> int:
     trust_path = HERE / "contracts/extensions/trust/command.agent-guard.v1.json"
     for p in (src_path, fix_path, trust_path):
         p.parent.mkdir(parents=True, exist_ok=True)
-    src_path.write_text(canonical_json(source), encoding="utf-8", newline="\n")
+    src_path.write_text(source_text, encoding="utf-8", newline="\n")
     fix_path.write_text(canonical_json(fixture), encoding="utf-8", newline="\n")
     trust_path.write_text(
         canonical_json({"extension": EXT, "schemaVersion": "guard.extension-trust-binding.v1", "trustClass": "external"}),
@@ -601,6 +652,7 @@ def main() -> int:
         newline="\n",
     )
     print(f"{len(CASES)} fixture cases passed; target commands executed: {result.get('target_commands_executed')}")
+    print(f"source size: {size} of {MAX_SOURCE_BYTES} bytes")
     print(f"wrote {src_path.relative_to(HERE)}\nwrote {fix_path.relative_to(HERE)}\nwrote {trust_path.relative_to(HERE)}")
     return 0
 

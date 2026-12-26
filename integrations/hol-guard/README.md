@@ -22,7 +22,8 @@ hol-guard command controls apply command.agent-guard --target-kind extension --s
 `scan`, `--help` and `--version` are read-only and not flagged. Each rule matches `agent-guard` directly
 and through `npx`, `bunx`, `pnpx`, `pnpm dlx`, `yarn dlx`, `npm exec` and `bun x`, as
 `@lostbee/agent-guard`, `@lostbee/agent-guard@latest`, each published version
-(`PUBLISHED_VERSIONS` in `build_extension.py`), or `--package @lostbee/agent-guard agent-guard`.
+(`PUBLISHED_VERSIONS` in `build_extension.py`), `github:LostBee/agent-guard`, its shorthand
+`LostBee/agent-guard`, or `--package @lostbee/agent-guard agent-guard`.
 
 A `--dry-run` after `--` is not a dry run (agent-guard stops reading options there), so
 `fix --yes -- --dry-run` stays reviewed. `hook install` and `hook uninstall` are matched with
@@ -39,6 +40,8 @@ Known gaps, where Guard's default review for unmodeled commands still applies:
 
 - A version pinned by name that is newer than `PUBLISHED_VERSIONS` (HOL's versioned-package matcher
   rejects scoped names). Add each release to `PUBLISHED_VERSIONS`, rebuild and send HOL an update.
+- A GitHub launch pinned to a branch or tag, such as `npx github:LostBee/agent-guard#v0.2.1`.
+- agent-guard run from a local clone (`node dist/bin.js`) or inside another script.
 - `bun exec "agent-guard ..."`: Bun runs that operand as a shell string, which the extension does not
   parse.
 
@@ -52,7 +55,7 @@ Conservative cases, reviewed although they only preview:
 
 ## Files
 
-- `build_extension.py`: the rules and 132 test cases. It writes the three files below and runs the cases
+- `build_extension.py`: the rules and 153 test cases. It writes the three files below and runs the cases
   through Guard's native policy engine, which never runs agent-guard.
 - `cli-surface.json`: agent-guard's command list in HOL's `guard.cli-surface.v1` format, for
   `hol-guard extensions generate --from cli`.
@@ -76,7 +79,10 @@ uv pip install --python .venv-hol hol-guard==3.62.0
 .venv-hol/bin/python integrations/hol-guard/build_extension.py       # macOS/Linux
 ```
 
-It prints `132 fixture cases passed; target commands executed: 0` and writes the JSON files.
+It prints `153 fixture cases passed; target commands executed: 0` and writes the JSON files.
+
+The script stops if the source file passes 1 MiB, because HOL's directory export refuses larger ones. Each
+name in `PACKAGE_NAMES` adds about 70 KB, so drop the oldest versions when space runs out.
 
 ## Send HOL an update
 
